@@ -1361,6 +1361,7 @@ import {
   closeSync, writePrevIds, writePagePrevIds, previewNotionZip, commitImportPages,
   type PageVersion, getPageHistory, deletePageVersion, clearPageHistory,
   sessionState, reportSession, type SessionState,
+  restorePageVersion, applyAuthoritativeRestore,
 } from '../composables/useSync';
 import {
   attachYjsDualWrite, detachYjsDualWrite, dualWriteBlock,
@@ -4931,12 +4932,22 @@ const overlayOpen = computed(() =>
 // 浮层开关也需即时刷新下拉刷新状态：浮层打开（如设置界面）时禁用原生下拉刷新，
 // 否则下滑是在滚浮层内容却触发全局刷新。
 watch(overlayOpen, syncPullRefresh);
-// 用历史快照覆盖当前页（深拷贝，触发 watch -> stampUpdated -> 上推同步）
-const restoreVersion = (v: PageVersion) => {
+// 恢复历史版本：优先走服务端原子覆盖（bump revision + barrier 广播），
+// 让所有端都收敛到同一版本；离线时才退回本地改写（下次联网走普通 LWW）。
+const restoreVersion = async (v: PageVersion) => {
   if (!activePage.value) return;
+  const pid = activePage.value.id;
+  historyOpen.value = false;
+  const authoritative = await restorePageVersion(pid, { title: v.title, tasks: v.tasks });
+  if (authoritative) {
+    applyAuthoritativeRestore(authoritative);
+    flashDataMsg('已恢复该版本并同步到所有设备');
+    return;
+  }
   activePage.value.title = v.title;
   activePage.value.tasks = JSON.parse(JSON.stringify(v.tasks));
-  historyOpen.value = false;
+  markDirty(pid);
+  flashDataMsg('已本地恢复该版本（联网后将尝试同步）');
 };
 const deleteVersion = async (ts: number) => {
   if (!historyPageId.value) return;

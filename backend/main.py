@@ -8,6 +8,7 @@ import ssl
 import time
 import urllib.parse
 import urllib.request
+import uuid
 from datetime import datetime, timezone
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -419,6 +420,23 @@ PAGE_SCALAR_FIELDS = [
 LOCAL_ONLY_FIELDS = ("isExpanded",)
 
 
+def _version_cmp(a: Dict, b: Dict) -> int:
+    """借鉴 CRDT 的确定性排序：Lamport clock → deviceId → 挂钟兜底。
+
+    挂钟时间戳只用于增量拉取水位，不再单独决定「谁覆盖谁」；两端都无 clock
+    时退化为旧行为，保证老客户端数据兼容。
+    """
+    ac = int(a.get("clock") or 0)
+    bc = int(b.get("clock") or 0)
+    if ac != bc:
+        return ac - bc
+    ad = str(a.get("deviceId") or "")
+    bd = str(b.get("deviceId") or "")
+    if ad != bd:
+        return -1 if ad < bd else 1
+    return _norm_ms(a.get("updatedAt")) - _norm_ms(b.get("updatedAt"))
+
+
 def _merge_pages(incoming: List[Dict], existing_pages: List[Dict]) -> List[Dict]:
     """块级 LWW 合并，语义对齐前端 mergePages。
 
@@ -515,10 +533,8 @@ def _merge_pages(incoming: List[Dict], existing_pages: List[Dict]) -> List[Dict]
                 if ot_ts > bt_del:
                     bt.pop("deletedAt", None)
                     bt.update(ot)
-            elif (_norm_ts(ot["updatedAt"]) if ot.get("updatedAt") else "0") >= (
-                _norm_ts(bt["updatedAt"]) if bt.get("updatedAt") else "0"
-            ):
-                bt.update(ot)                  # 远端块更新 → 浅合并覆盖
+            elif _version_cmp(ot, bt) >= 0:
+                bt.update(ot)                  # 远端块更新 → 浅合并覆盖（Lamport 裁决）
         # 墓碑块不参与 prevId 链，统一挪到末尾，避免其 prevId=null 破坏活块顺序
         dead = [t for t in out if t.get("deletedAt")]
         if dead:
@@ -560,6 +576,8 @@ def _merge_pages(incoming: List[Dict], existing_pages: List[Dict]) -> List[Dict]
         merged_page = {k: (list(v) if isinstance(v, list) else v) for k, v in cur.items()}
         _scalar_lww(merged_page, inc)
         merged_page["tasks"] = _tasks_lww(merged_page.get("tasks", []), inc.get("tasks", []))
+        # Lamport：合并后 clock 取双方最大值；winner 的 deviceId 随内容一起被采用。
+        merged_page["clock"] = max(int(cur.get("clock") or 0), int(inc.get("clock") or 0))
         merged[pid] = merged_page
 
     # 保留仅存在于服务端的页（其他设备创建、且 incoming 未提及的）
@@ -1196,6 +1214,116 @@ async def get_page(page_id: str, room: str = Depends(get_room)):
         if page["id"] == page_id:
             return {"success": True, "data": page}
     return {"success": False, "error": "Page not found"}
+
+
+# === 历史版本恢复：服务端一等公民 ===
+# 普通 CLIENT_UPDATE 走块级 LWW 并集合并，无法表达「整页原子回滚」。
+# 恢复必须绕过合并：服务端原子覆盖整页、补墓碑、bump revision，并广播
+# SERVER_RESTORE barrier，让其它端强制接受而不是拿旧时间戳再覆盖回来。
+def _restore_page_from(base: Dict, snapshot_data: Dict, now_ms: int) -> Dict:
+    """由快照数据构造权威页面：整页覆盖，删除的块用墓碑保留。"""
+    restored = {k: v for k, v in base.items() if k not in LOCAL_ONLY_FIELDS}
+    for k, v in (snapshot_data or {}).items():
+        if k in LOCAL_ONLY_FIELDS:
+            continue
+        restored[k] = v if not isinstance(v, (dict, list)) else json.loads(json.dumps(v, ensure_ascii=False))
+
+    snap_tasks = [t for t in (restored.get("tasks") or []) if not t.get("deletedAt")]
+    snap_ids = {t.get("id") for t in snap_tasks}
+    merged_tasks: List[Dict] = []
+    for t in snap_tasks:
+        nt = dict(t)
+        nt["updatedAt"] = now_ms
+        nt.pop("deletedAt", None)
+        merged_tasks.append(nt)
+    # 快照之后新增、快照里没有的块：打墓碑而不是直接丢弃，保证其它端能消化删除
+    for t in (base.get("tasks") or []):
+        if t.get("id") not in snap_ids:
+            tomb = dict(t)
+            tomb["deletedAt"] = now_ms
+            tomb["updatedAt"] = now_ms
+            merged_tasks.append(tomb)
+    restored["tasks"] = _heal_prev_id_chain(merged_tasks)
+
+    # 服务端权威时间戳：所有字段/块统一为本刻，避免新旧时间戳混合被后续 LWW 改写
+    restored["updatedAt"] = now_ms
+    restored["fieldTs"] = {f: now_ms for f in PAGE_SCALAR_FIELDS}
+    restored.pop("deletedAt", None)  # 恢复到历史版本 = 页面重新存活
+    restored["rev"] = int(base.get("rev") or 0) + 1
+    restored["clock"] = max(int(base.get("clock") or 0), now_ms) + 1
+    restored["deviceId"] = "server"
+    return restored
+
+
+async def _broadcast_restore(room: str, page: Dict) -> None:
+    """restore barrier：其它端必须整页替换，不能参与 LWW 合并。"""
+    await manager.broadcast(
+        json.dumps({
+            "type": "SERVER_RESTORE",
+            "pageId": page.get("id"),
+            "revision": page.get("rev"),
+            "data": [page],
+        }),
+        room=room,
+    )
+
+
+@app.post("/api/pages/{page_id}/snapshots")
+async def create_page_snapshot(page_id: str, payload: Dict, room: str = Depends(get_room)):
+    """由服务端保存当前页面快照（所有端可见），供后续 restore 使用。"""
+    cur = next((p for p in await db.load_pages(room) if p.get("id") == page_id), None)
+    if cur is None:
+        return {"success": False, "error": "Page not found"}
+    now_ms = int(time.time() * 1000)
+    snap = {
+        "id": f"snap-{page_id}-{uuid.uuid4().hex[:16]}",
+        "pageId": page_id,
+        "ts": _now_iso(),
+        "label": payload.get("label"),
+        "data": payload.get("data") or {k: v for k, v in cur.items() if k not in LOCAL_ONLY_FIELDS},
+    }
+    await db.save_snapshot(snap, room)
+    return {"success": True, "data": {k: v for k, v in snap.items() if k != "data"}}
+
+
+@app.get("/api/pages/{page_id}/snapshots")
+async def list_page_snapshots(page_id: str, room: str = Depends(get_room)):
+    return {"success": True, "data": await db.list_snapshots(page_id, room)}
+
+
+@app.post("/api/pages/{page_id}/restore")
+async def restore_page(page_id: str, payload: Dict, room: str = Depends(get_room)):
+    """原子恢复：整页覆盖 + 墓碑 + revision + barrier 广播。"""
+    pages = await db.load_pages(room)
+    cur = next((p for p in pages if p.get("id") == page_id), None)
+    if cur is None:
+        return {"success": False, "error": "Page not found"}
+
+    snapshot_id = payload.get("snapshotId")
+    if snapshot_id:
+        snap = await db.get_snapshot(snapshot_id, room)
+        if not snap or snap.get("pageId") != page_id:
+            return {"success": False, "error": "Snapshot not found"}
+        snapshot_data = snap["data"]
+        label = snap.get("label")
+    else:
+        snapshot_data = payload.get("data") or {}
+        label = payload.get("label")
+
+    now_ms = int(time.time() * 1000)
+    # 恢复前先留一份当前状态，保证「恢复错了还能再恢复回去」（Notion 同款）
+    await db.save_snapshot({
+        "id": f"snap-{page_id}-{uuid.uuid4().hex[:16]}",
+        "pageId": page_id,
+        "ts": _now_iso(),
+        "label": label or "恢复前",
+        "data": {k: v for k, v in cur.items() if k not in LOCAL_ONLY_FIELDS},
+    }, room)
+
+    restored = _restore_page_from(cur, snapshot_data, now_ms)
+    await db.save_page(restored, room)   # 直接覆盖：绝不走 _merge_pages
+    await _broadcast_restore(room, restored)
+    return {"success": True, "data": restored, "revision": restored["rev"]}
 
 
 # REST API：三个端点只负责把 incoming 交给统一写入口，不再自己实现

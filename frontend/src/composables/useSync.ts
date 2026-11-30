@@ -19,7 +19,9 @@ export interface Task {
   // null 表示该块是其父级下的第一个块。见 orderTasks()。
   prevId?: string | null;
   deletedAt?: number;   // 块级墓碑时间戳（ms）。与 Page.deletedAt 一致，块删除也走墓碑参与合并
-  updatedAt?: number;   // 客户端生成的时间戳（ms），供块级 LWW 合并
+  updatedAt?: number;   // 挂钟时间戳（ms），仅用于增量拉取水位；不再作为冲突裁决依据
+  clock?: number;       // Lamport 逻辑时钟（本端单调、收到远端最大值后跟进）
+  deviceId?: string;    // 产生该版本的设备会话 id，与 clock 组成确定性排序
 }
 
 export interface Page {
@@ -38,6 +40,9 @@ export interface Page {
   isTemplate?: boolean; // 模板页：从侧边栏树隐藏，收进「模板」区，可一键套用新建副本
   prevId?: string | null;  // 同一父级下的前一个页面 id（页面顺序链，与块的 prevId 同思路；根页也有链）
   fieldTs?: Record<string, number>; // 各偏好/结构字段的最后修改时刻（逐字段 LWW，取代整页时间戳裁决）
+  clock?: number;       // Lamport 逻辑时钟：冲突裁决的第一关键字（取代设备挂钟）
+  deviceId?: string;    // 设备会话 id：时钟相同时的确定性 tie-breaker
+  rev?: number;         // 服务端恢复版本：barrier 用，普通编辑不得回退
 }
 
 // === 会话接力（Session）：用户「当下正在做的事」 ===
@@ -218,6 +223,46 @@ const tsOf = (v: unknown): number => {
 /** 字段级时间戳；存量数据没有 fieldTs 时回退到整页时间戳，保持与老客户端兼容。 */
 const fieldTsOf = (p: Page, f: string): number => p.fieldTs?.[f] ?? tsOf(p.updatedAt);
 
+// === 逻辑时钟（借鉴 Notion CRDT：session ID + Lamport clock） ===
+// 设备挂钟不可靠（改系统时间 / 时区 / 离线设备时钟漂移），不能直接裁决冲突。
+// 这里用「Lamport clock 优先、deviceId 次之、挂钟兜底」的确定性比较；
+// 无 clock 的存量数据自动退化为旧的挂钟比较，保持向后兼容。
+const DEVICE_ID: string = (() => {
+  try {
+    const KEY = 'nexus_device_id';
+    let id = localStorage.getItem(KEY);
+    if (!id) {
+      id = `dev-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+      localStorage.setItem(KEY, id);
+    }
+    return id;
+  } catch {
+    return `dev-${Math.random().toString(36).slice(2)}`;
+  }
+})();
+let lamportClock = 0;
+const bumpClock = (): number => {
+  lamportClock += 1;
+  return lamportClock;
+};
+const absorbClock = (pages: Page[]): void => {
+  for (const p of pages) {
+    lamportClock = Math.max(lamportClock, Number(p.clock) || 0);
+    for (const t of p.tasks) lamportClock = Math.max(lamportClock, Number(t.clock) || 0);
+  }
+};
+type Versioned = { clock?: number; deviceId?: string; updatedAt?: number };
+/** >0 表示 a 胜出；唯一确定性排序，不再依赖到达顺序或设备挂钟。 */
+const versionCompare = (a: Versioned, b: Versioned): number => {
+  const ac = Number(a.clock) || 0;
+  const bc = Number(b.clock) || 0;
+  if (ac !== bc) return ac - bc;
+  const ad = a.deviceId ?? '';
+  const bd = b.deviceId ?? '';
+  if (ad !== bd) return ad < bd ? -1 : 1;
+  return tsOf(a.updatedAt) - tsOf(b.updatedAt);
+};
+
 const mergePages = (local: Page[], remote: Page[]): Page[] => {
   const out: Page[] = local.map((p) => ({ ...p, tasks: [...p.tasks] }));
   const byId = new Map(out.map((p) => [p.id, p]));
@@ -259,7 +304,13 @@ const mergePages = (local: Page[], remote: Page[]): Page[] => {
     }
     lp.fieldTs = Object.keys(nextFieldTs).length ? nextFieldTs : undefined;
     // isExpanded 刻意不参与上面的循环：本机视图态永不采用远端值。
-    if (tsOf(rp.updatedAt) > tsOf(lp.updatedAt)) lp.updatedAt = rp.updatedAt;
+    // 页级冲突用 Lamport clock + deviceId 裁决；rev（服务端恢复版本）只增不减。
+    if (versionCompare(rp, lp) > 0) {
+      lp.updatedAt = rp.updatedAt;
+      lp.clock = rp.clock;
+      lp.deviceId = rp.deviceId;
+    }
+    if (rp.rev && (!lp.rev || rp.rev > lp.rev)) lp.rev = rp.rev;
 
     // 块级：逐块比较 block.updatedAt。
     // 这是阶段一的核心修复——原先是 Object.assign(lt, rt) 无条件用远端覆盖，
@@ -301,9 +352,7 @@ const mergePages = (local: Page[], remote: Page[]): Page[] => {
       }
       // 两端都有：谁的块时间戳新就保留谁。
       // 块没有 updatedAt（旧数据）时退化为「远端优先」，与历史行为一致，不至于丢块。
-      const ltTs = tsOf((lt as { updatedAt?: number }).updatedAt);
-      const rtTs = tsOf((rt as { updatedAt?: number }).updatedAt);
-      if (rtTs >= ltTs) {
+      if (versionCompare(rt as Versioned, lt as Versioned) >= 0) {
         Object.assign(lt, rt);
       }
     }
@@ -478,7 +527,10 @@ const stampUpdated = (pages: Page[], onlyIds?: string[]): { changed: string[]; l
     }
     pageScalarCache.set(p.id, cur);
     p.fieldTs = fieldTs;
-    p.updatedAt = now;
+    p.updatedAt = now;                 // 仅作增量拉取水位，不参与冲突裁决
+    const clk = bumpClock();            // Lamport：本地单调，冲突裁决第一关键字
+    p.clock = clk;
+    p.deviceId = DEVICE_ID;
     changed.push(p.id);
 
     for (const t of p.tasks) {
@@ -486,6 +538,8 @@ const stampUpdated = (pages: Page[], onlyIds?: string[]): { changed: string[]; l
       if (blockStampCache.get(t.id) === bfp) continue;  // 块没变 → 不打戳
       blockStampCache.set(t.id, bfp);
       t.updatedAt = now;
+      t.clock = clk;
+      t.deviceId = DEVICE_ID;
     }
   }
   return { changed, localOnly };
@@ -909,6 +963,8 @@ const applyRemotePages = (incoming: Page[]): void => {
     let hasLocalNewPage = false;
     try {
       const current = currentPagesRef?.value ?? [];
+      // Lamport：收到远端后跟进其逻辑时钟，保证本地下一次编辑严格晚于已知全局状态
+      absorbClock(incoming);
       // 以内存为基准：磁盘在 300ms 防抖窗口内仍是操作前的旧快照，
       // 用它做 base 会把刚删的块 / 刚建的页覆盖回去。
       const base = current.length > 0 ? mergePages(current, incoming) : incoming;
@@ -1090,6 +1146,67 @@ export const pushAll = async (pages: Page[]) => {
 };
 
 /**
+ * 服务端权威恢复：把本地快照交给服务端原子覆盖整页、bump revision 并广播 barrier。
+ * 离线时返回 null，由调用方退回本地恢复（下次联网仍走普通 LWW，无法保证全局原子）。
+ */
+export const restorePageVersion = async (
+  pageId: string,
+  data: Partial<Page>,
+  snapshotId?: string,
+): Promise<Page | null> => {
+  if (!backendReachable) return null;
+  try {
+    const body: Record<string, unknown> = {};
+    if (snapshotId) body.snapshotId = snapshotId;
+    if (data) body.data = forSyncPage(data as Page);
+    const r = await apiRequest(`/pages/${encodeURIComponent(pageId)}/restore`, {
+      method: 'POST', body: JSON.stringify(body),
+    });
+    if (!r?.success || !r.data) return null;
+    return sanitizeLoadedPages([r.data as Page])[0] ?? null;
+  } catch (e) {
+    console.warn('[NEXUS SYNC] 服务端恢复失败，退回本地恢复', e);
+    return null;
+  }
+};
+
+/** 应用服务端 restore barrier：整页强制替换，并重置基线避免本端回推旧内容。 */
+export const applyAuthoritativeRestore = (serverPage: Page): void => {
+  if (!currentPagesRef) return;
+  const pages = currentPagesRef.value;
+  const idx = pages.findIndex((p) => p.id === serverPage.id);
+  const adopted: Page = {
+    ...serverPage,
+    isExpanded: idx >= 0 ? pages[idx].isExpanded : true,
+  };
+  if (idx >= 0) pages[idx] = adopted;
+  else pages.push(adopted);
+  currentPagesRef.value = orderPages([...pages]);
+  absorbClock([adopted]);
+  // 远端权威状态设为已提交基线：4s 对账不会把刚恢复的页当成本地漏改再推回去。
+  writeBaselineFor(adopted);
+  void saveLocal(currentPagesRef.value);
+};
+
+/**
+ * 启动对账：只上推「本地确实比远端新」的页（离线期间的真实编辑）。
+ *
+ * 绝不能在 initSync 里无条件 pushAll：本地缓存往往是旧版本，服务端刚被其它端
+ * 恢复/更新过，一打开就把旧快照推回去 = 用户看到的「打开就覆盖正确版本」。
+ * 判定标准是本地页时间戳严格大于远端同 id 页；本地新建/远端缺失的页仍需上推。
+ * 同戳内容不同时保持克制（不推），让服务端 LWW 裁决，避免两端各自认为对方旧。
+ */
+export const pushPendingLocal = (local: Page[], remote: Page[] | null): void => {
+  const remoteById = new Map((remote ?? []).map((p) => [p.id, p]));
+  const pending = local.filter((p) => {
+    const rp = remoteById.get(p.id);
+    if (!rp) return true;               // 本地新建 / 远端尚未有
+    return tsOf(p.updatedAt) > tsOf(rp.updatedAt);
+  });
+  if (pending.length) void pushAll(pending);
+};
+
+/**
  * 「整表替换」的唯一提交入口：备份恢复 / Markdown 导入 / ZIP 导入都走这里。
  * 落盘 + 重建基线 + 全量上推顺序固定：若不重建基线，整表赋值触发的 watch 会在
  * 300ms 后把全库当成「本端新编辑」逐页打新戳再推一遍，把其它设备刚改的内容冲掉。
@@ -1227,6 +1344,14 @@ const connectWS = (pagesRef: Ref<Page[]>) => {
           // 回退兼容：旧后端不返回 acceptedIds 时，按批次整体清空
           outboxPages = null;
         }
+        return;
+      }
+
+      // 服务端恢复 barrier：整页强制替换，绝不走 LWW 合并，
+      // 否则其它端会拿本地旧时间戳把刚恢复的版本再次覆盖。
+      if (msg.type === 'SERVER_RESTORE' && Array.isArray(msg.data)) {
+        const p = sanitizeLoadedPages(msg.data as Page[])[0];
+        if (p) applyAuthoritativeRestore(p);
         return;
       }
 
@@ -1808,9 +1933,11 @@ export const initSync = async (pagesRef: Ref<Page[]>): Promise<boolean> => {
   //    其它端发生变更的页；无 cursor 时拉全量（首装/换设备）。
   //    【加固】本地仅剩种子页时忽略游标、强制全量重拉：此时本地不是有效数据，
   //    增量语义（只取 since 之后的变更）恰好会把服务端全量挡在门外。
+  if (local) absorbClock(local);
   const seedOnly = isSeedOnlySnapshot(local);
   if (seedOnly) console.warn('[NEXUS SYNC] 检测到本地仅剩默认种子页，强制全量重拉以恢复文档');
   const remote = await fetchRemotePages(seedOnly ? 0 : lastSyncCursor.value);
+  if (remote) absorbClock(remote);
   // 会话接力与 pages 握手并行：只拉一份轻量 UI 状态，不阻塞首屏。
   // 拿不到（旧后端 / 离线）就完全退回本机 hash + 本地最近访问。
   void fetchRemoteSession();
@@ -1841,11 +1968,14 @@ export const initSync = async (pagesRef: Ref<Page[]>): Promise<boolean> => {
     const merged = mergePages(base, sanitizeLoadedPages(remote));
     pagesRef.value = orderPages(merged);
     await saveLocal(pagesRef.value);
-    void pushAll(pagesRef.value);
+    // 【关键止血】只推本地真比远端新的页。无条件 pushAll 会让任何一端打开页面
+    // 就把本地陈旧缓存推回服务端，覆盖其它端刚做的恢复/编辑（用户反馈的错版根因）。
+    pushPendingLocal(base, remote);
   } else if (local && !remote) {
     // 后端不可用或为空：保持本地并尝试上推（同样不阻塞）。
     // 但退化产物绝不上推：此时服务端可能只是暂时 401，把种子页写进去会污染正式文档。
-    if (!seedOnly) void pushAll(pagesRef.value);
+    // backendReachable 只有 REST 真成功（含空数据）才为 true，可区分「空库」与「鉴权失败」。
+    if (!seedOnly && backendReachable) pushPendingLocal(pagesRef.value, []);
   } else if (!local && !remote) {
     // 本地与远端都无数据：创建初始默认页（仅首次装机）
     const seed: Page[] = [{

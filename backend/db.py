@@ -81,6 +81,17 @@ class Database(ABC):
     async def delete_page(self, page_id: str, room: str) -> None:
         """物理删除该 room 下的指定页。"""
 
+    # ---- 服务端页面快照（历史版本恢复的一等公民） ----
+    # 默认实现保证老后端/测试替身不因新增接口而挂掉；真实后端均覆盖。
+    async def save_snapshot(self, snapshot: Dict, room: str) -> None:
+        raise NotImplementedError
+
+    async def list_snapshots(self, page_id: str, room: str) -> List[Dict]:
+        return []
+
+    async def get_snapshot(self, snapshot_id: str, room: str) -> Optional[Dict]:
+        return None
+
     @abstractmethod
     async def save_asset(self, asset_id: str, blob: bytes, room: str) -> None:
         """写入 / 覆盖二进制资产。"""
@@ -213,6 +224,12 @@ class SQLiteDatabase(Database):
         "(token TEXT PRIMARY KEY, room TEXT NOT NULL, role TEXT NOT NULL, "
         "created_by TEXT, created_at REAL, expires_at REAL)"
     )
+    _CREATE_SNAPSHOTS = (
+        "CREATE TABLE IF NOT EXISTS page_snapshots "
+        "(id TEXT NOT NULL, room TEXT NOT NULL DEFAULT 'public', "
+        "page_id TEXT NOT NULL, ts TEXT NOT NULL, label TEXT, data TEXT, "
+        "PRIMARY KEY (id, room))"
+    )
 
     def __init__(self, path: str) -> None:
         self._path = path
@@ -233,6 +250,7 @@ class SQLiteDatabase(Database):
         self._conn.execute(self._CREATE_USERS)
         self._conn.execute(self._CREATE_MEMBERSHIPS)
         self._conn.execute(self._CREATE_INVITE_LINKS)
+        self._conn.execute(self._CREATE_SNAPSHOTS)
         self._conn.commit()
         self._sync_migrate()
 
@@ -338,6 +356,44 @@ class SQLiteDatabase(Database):
         with self._lock:
             self._conn.execute("DELETE FROM pages WHERE id=? AND room=?", (page_id, room))
             self._conn.commit()
+
+    def _sync_save_snapshot(self, snapshot: Dict, room: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO page_snapshots (id, room, page_id, ts, label, data) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (snapshot["id"], room, snapshot["pageId"], snapshot["ts"],
+                 snapshot.get("label"), json.dumps(snapshot["data"], ensure_ascii=False)),
+            )
+            self._conn.commit()
+
+    def _sync_list_snapshots(self, page_id: str, room: str) -> List[Dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, page_id, ts, label, data FROM page_snapshots "
+                "WHERE room=? AND page_id=? ORDER BY ts DESC LIMIT 100",
+                (room, page_id),
+            ).fetchall()
+        out: List[Dict] = []
+        for r in rows:
+            d = _parse_data(r[4])
+            if d is None:
+                continue
+            out.append({"id": r[0], "pageId": r[1], "ts": r[2], "label": r[3], "data": d})
+        return out
+
+    def _sync_get_snapshot(self, snapshot_id: str, room: str) -> Optional[Dict]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, page_id, ts, label, data FROM page_snapshots WHERE id=? AND room=?",
+                (snapshot_id, room),
+            ).fetchone()
+        if not row:
+            return None
+        d = _parse_data(row[4])
+        if d is None:
+            return None
+        return {"id": row[0], "pageId": row[1], "ts": row[2], "label": row[3], "data": d}
 
     def _sync_save_asset(self, asset_id: str, blob: bytes, room: str) -> None:
         with self._lock:
@@ -535,6 +591,15 @@ class SQLiteDatabase(Database):
     async def delete_page(self, page_id: str, room: str) -> None:
         await self._run(self._sync_delete_page, page_id, room)
 
+    async def save_snapshot(self, snapshot: Dict, room: str) -> None:
+        await self._run(self._sync_save_snapshot, snapshot, room)
+
+    async def list_snapshots(self, page_id: str, room: str) -> List[Dict]:
+        return await self._run(self._sync_list_snapshots, page_id, room)
+
+    async def get_snapshot(self, snapshot_id: str, room: str) -> Optional[Dict]:
+        return await self._run(self._sync_get_snapshot, snapshot_id, room)
+
     async def save_asset(self, asset_id: str, blob: bytes, room: str) -> None:
         await self._run(self._sync_save_asset, asset_id, blob, room)
 
@@ -680,6 +745,12 @@ class PostgresDatabase(Database):
         "token TEXT PRIMARY KEY, room TEXT NOT NULL, role TEXT NOT NULL, "
         "created_by TEXT, created_at DOUBLE PRECISION, expires_at DOUBLE PRECISION)"
     )
+    _CREATE_SNAPSHOTS = (
+        "CREATE TABLE IF NOT EXISTS page_snapshots ("
+        "id TEXT NOT NULL, room TEXT NOT NULL DEFAULT 'public', "
+        "page_id TEXT NOT NULL, ts TEXT NOT NULL, label TEXT, data JSONB, "
+        "PRIMARY KEY (id, room))"
+    )
 
     def __init__(self, dsn: str) -> None:
         self._dsn = dsn
@@ -700,6 +771,7 @@ class PostgresDatabase(Database):
             await conn.execute(self._CREATE_USERS)
             await conn.execute(self._CREATE_MEMBERSHIPS)
             await conn.execute(self._CREATE_INVITE_LINKS)
+            await conn.execute(self._CREATE_SNAPSHOTS)
         await self._migrate()
 
     async def _migrate(self) -> None:
@@ -739,6 +811,38 @@ class PostgresDatabase(Database):
             if d is not None:
                 out.append(d)
         return out
+
+    async def save_snapshot(self, snapshot: Dict, room: str) -> None:
+        async with self._pool.acquire() as conn:
+            await conn.execute(
+                "INSERT INTO page_snapshots (id, room, page_id, ts, label, data) "
+                "VALUES ($1, $2, $3, $4, $5, $6::jsonb) "
+                "ON CONFLICT (id, room) DO UPDATE SET "
+                "ts=EXCLUDED.ts, label=EXCLUDED.label, data=EXCLUDED.data",
+                (snapshot["id"], room, snapshot["pageId"], snapshot["ts"],
+                 snapshot.get("label"), json.dumps(snapshot["data"], ensure_ascii=False)),
+            )
+
+    async def list_snapshots(self, page_id: str, room: str) -> List[Dict]:
+        async with self._pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT id, page_id, ts, label, data FROM page_snapshots "
+                "WHERE room=$1 AND page_id=$2 ORDER BY ts DESC LIMIT 100", room, page_id)
+        return [
+            {"id": r["id"], "pageId": r["page_id"], "ts": r["ts"],
+             "label": r["label"], "data": _parse_data(r["data"]) or {}}
+            for r in rows
+        ]
+
+    async def get_snapshot(self, snapshot_id: str, room: str) ->Optional[Dict]:
+        async with self._pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT id, page_id, ts, label, data FROM page_snapshots WHERE id=$1 AND room=$2",
+                snapshot_id, room)
+        if not row:
+            return None
+        return {"id": row["id"], "pageId": row["page_id"], "ts": row["ts"],
+                "label": row["label"], "data": _parse_data(row["data"]) or {}}
 
     async def save_page(self, page: Dict, room: str) -> None:
         ts = page.get("updatedAt") or _now_iso()
