@@ -2877,6 +2877,9 @@ onMounted(async () => {
   };
   document.addEventListener('keydown', handleEscape);
   document.addEventListener('keydown', handleSearchHotkey);
+  // 块选择态的复制/剪切：焦点可能在 body 或非块元素上，元素级 @copy 收不到
+  document.addEventListener('copy', (e) => onDocumentClipboard(e as ClipboardEvent, false));
+  document.addEventListener('cut', (e) => onDocumentClipboard(e as ClipboardEvent, true));
 
   // 撤销栈基线：初始矩阵入栈，保证第一次 Ctrl+Z 有可回退的状态
   commitHistory();
@@ -2946,7 +2949,12 @@ onMounted(async () => {
         if (info) { selFocus.value = info; applyLogicalSelection(info, info); }
       }
     }
-    selAnchor.value = null; selFocus.value = null;
+    // 跨块拖选后必须保留逻辑选区：原生 Selection 在多个 contenteditable 之间
+    // 只保留首块（实测 Selection.toString() 只有第一行），复制/剪切若依赖它就会丢行。
+    // 纯单击或拖完没有形成有效选区时才清空。
+    if (!pointerDragged || !hasTextSelection()) {
+      selAnchor.value = null; selFocus.value = null;
+    }
   });
 
   // 安卓 WebView 长按选词由系统建立 DOM Selection，只派发 selectionchange，
@@ -3062,7 +3070,9 @@ onMounted(async () => {
         }, 350);
       }
     }
-    selAnchor.value = null; selFocus.value = null;
+    if (!pointerDragged || !hasTextSelection()) {
+      selAnchor.value = null; selFocus.value = null;
+    }
   });
 }); // end onMounted
 
@@ -5634,6 +5644,192 @@ const splitBlockAtCaret = (el: HTMLElement, offset: number): { before: string; a
   return { before: clean(fragWrap.innerHTML), after: clean(afterWrap.innerHTML) };
 };
 
+// 跨块选区范围：逻辑选区优先于原生 DOM 选区。
+// 原生 Selection 在多个 contenteditable 宿主之间只保留首块（实测只拿到第一行），
+// 所以复制/剪切/粘贴必须以 selAnchor/selFocus 为准。
+interface LogicalRange { lo: SelPoint; hi: SelPoint; firstIdx: number; lastIdx: number }
+const resolveLogicalRange = (): LogicalRange | null => {
+  const native = getLogicalSelection();
+  const a = selAnchor.value ?? native?.a;
+  const f = selFocus.value ?? native?.f;
+  if (!a || !f) return null;
+  const ia = blockIndexOf(a.blockId); const ifr = blockIndexOf(f.blockId);
+  if (ia < 0 || ifr < 0) return null;
+  const lo = ia < ifr ? a : f;
+  const hi = ia < ifr ? f : a;
+  if (ia === ifr && lo.offset >= hi.offset) return null;
+  return { lo, hi, firstIdx: Math.min(ia, ifr), lastIdx: Math.max(ia, ifr) };
+};
+
+// 跨块复制：每块的类型 / 缩进 / 完成态 / payload 一起编码。
+// - text/html 用 data-nexus-* 属性携带结构化信息（粘回本应用可无损恢复块类型）
+// - text/plain 加 Markdown 风格前缀（粘到 Notion / 飞书等外部应用也能看出语义）
+interface ClipPart { html: string; text: string; type: string; indent: number; completed: boolean; payload?: any }
+const PLAIN_PREFIX: Record<string, string> = {
+  h1: '# ', h2: '## ', h3: '### ', todo: '- [ ] ', bullet: '- ', numbered: '1. ',
+  quote: '> ', toggle: '▸ ', callout: '💡 ', divider: '———',
+};
+const encodeClipParts = (parts: ClipPart[]): { text: string; html: string } => {
+  const text = parts.map((p) => {
+    const prefix = p.type === 'todo' && p.completed ? '- [x] ' : (PLAIN_PREFIX[p.type] || '');
+    return '  '.repeat(Math.min(p.indent, 4)) + prefix + p.text;
+  }).join('\n');
+  const html = parts.map((p) => {
+    let attrs = ` data-nexus-type="${p.type}" data-nexus-indent="${p.indent}"`;
+    if (p.type === 'todo') attrs += ` data-nexus-completed="${p.completed ? 1 : 0}"`;
+    if (p.payload && Object.keys(p.payload).length) {
+      attrs += ` data-nexus-payload="${encodeURIComponent(JSON.stringify(p.payload))}"`;
+    }
+    const inner = p.html || '<br>';
+    // 结构化属性放在最内层元素上（粘回本应用时 n.innerHTML 才是纯正文，不带装饰符号）。
+    // 外层用真实语义标签，粘到 Notion / Word / 飞书等外部应用也能显示列表 / 标题 / 引用。
+    switch (p.type) {
+      case 'h1': case 'h2': case 'h3': return `<${p.type}${attrs}>${inner}</${p.type}>`;
+      case 'bullet': return `<ul><li${attrs}>${inner}</li></ul>`;
+      case 'numbered': return `<ol><li${attrs}>${inner}</li></ol>`;
+      case 'todo': return `<ul><li${attrs}>${p.completed ? '☑ ' : '☐ '}${inner}</li></ul>`;
+      case 'quote': return `<blockquote${attrs}>${inner}</blockquote>`;
+      case 'toggle': return `<details${attrs}><summary>${inner}</summary></details>`;
+      case 'callout': return `<blockquote${attrs}>💡 ${inner}</blockquote>`;
+      default: return `<div${attrs}>${inner}</div>`;
+    }
+  }).join('');
+  return { text, html };
+};
+
+// 由 task 构造一条剪贴板数据：优先取 DOM 片段（保留行内格式 / 局部选区），
+// 整块选择时用 rawHtml=task.content（虚拟滚动下 DOM 可能未挂载，数据才权威）。
+const taskClipPart = (t: Task, el?: HTMLElement | null, from = 0, to?: number, rawHtml?: string): ClipPart => {
+  let inner = '';
+  const div = document.createElement('div');
+  if (rawHtml !== undefined) {
+    inner = rawHtml === '<br>' ? '' : rawHtml;
+  } else if (el) {
+    const end = to ?? (el.textContent || '').length;
+    const range = document.createRange();
+    setBoundary(range, el, from, true);
+    setBoundary(range, el, end, false);
+    const wrap = document.createElement('div');
+    wrap.appendChild(range.cloneContents());
+    inner = wrap.innerHTML === '<br>' ? '' : wrap.innerHTML;
+  } else {
+    // 非可编辑块（分割线 / 图片 / 代码块等）没有 contenteditable 宿主，用语义占位
+    const raw = t.type === 'codeblock' ? (t.payload?.code || t.content || '')
+      : t.type === 'image' ? '[图片]' : t.type === 'kanban' ? '[看板]' : (PLAIN_PREFIX[t.type] || '').trim();
+    div.textContent = raw;
+    inner = div.innerHTML;
+  }
+  div.innerHTML = inner;
+  return {
+    html: inner,
+    text: div.textContent || '',
+    type: t.type,
+    indent: t.indentLevel || 0,
+    completed: !!t.completed,
+    payload: t.payload,
+  };
+};
+
+const extractSelectionContent = (r: LogicalRange): { text: string; html: string } => {
+  const list = activePage.value?.tasks ?? [];
+  const parts: ClipPart[] = [];
+  for (let i = r.firstIdx; i <= r.lastIdx && i < list.length; i++) {
+    const t = list[i];
+    parts.push(taskClipPart(
+      t,
+      inputRefs.value[t.id],
+      i === r.firstIdx ? r.lo.offset : 0,
+      i === r.lastIdx ? r.hi.offset : undefined,
+    ));
+  }
+  return encodeClipParts(parts);
+};
+
+// 块选择态（Esc + ↑↓ 整块选中）：按文档顺序导出所有选中块，同样带类型 / 缩进 / payload
+const selectedBlocksClip = (): { text: string; html: string } | null => {
+  if (!activePage.value || !blockSelectMode.value || selectedTaskIds.value.size === 0) return null;
+  const ids = selectedTaskIds.value;
+  const parts = activePage.value.tasks
+    .filter((t) => !t.deletedAt && ids.has(t.id))
+    .map((t) => taskClipPart(t, inputRefs.value[t.id], 0, undefined, t.content));
+  return parts.length ? encodeClipParts(parts) : null;
+};
+
+// 复制 / 剪切统一在 document 级处理：
+// 跨块选区时浏览器可能把 copy 事件派到 body 而非块元素，元素上的 @copy 收不到；
+// 同时也覆盖 Esc 的块选择态。两种来源都写「带块类型」的多行内容。
+const onDocumentClipboard = (e: ClipboardEvent, cut: boolean) => {
+  if (!e.clipboardData) return;
+  // 输入框 / 非块编辑器的复制交给浏览器默认，避免劫持标题、搜索框等
+  const t = e.target as HTMLElement | null;
+  if (t?.closest?.('input, textarea, [contenteditable="true"]:not(.ce-block)')) return;
+  const active = document.activeElement as HTMLElement | null;
+  if (active?.closest?.('input, textarea')) return;
+
+  if (blockSelectMode.value && selectedTaskIds.value.size > 0) {
+    const clip = selectedBlocksClip();
+    if (!clip) return;
+    e.preventDefault();
+    e.clipboardData.setData('text/plain', clip.text);
+    e.clipboardData.setData('text/html', clip.html);
+    if (cut) deleteSelectedBlocks();
+    return;
+  }
+
+  // 文本拖选 / 键盘 Shift 选区：逻辑选区可能跨多个块
+  const r = resolveLogicalRange();
+  if (!r) return;
+  const { text, html } = extractSelectionContent(r);
+  if (!text && !html) return;
+  e.preventDefault();
+  e.clipboardData.setData('text/plain', text);
+  e.clipboardData.setData('text/html', html);
+  if (cut) deleteSelectionContents();
+};
+
+// 粘贴时解析本应用写出的 text/html；没有 data-nexus-type 就当外部富文本，返回 null
+interface ClipMeta { html: string; type: string; indent: number; completed: boolean; payload?: any }
+const parseClipboardHtml = (html: string): ClipMeta[] | null => {
+  if (!html) return null;
+  const div = document.createElement('div');
+  div.innerHTML = html;
+  const nodes = Array.from(div.querySelectorAll('[data-nexus-type]'));
+  if (!nodes.length) return null;
+  return nodes.map((n) => {
+    const type = n.getAttribute('data-nexus-type') || 'text';
+    const indent = Number(n.getAttribute('data-nexus-indent') || 0) || 0;
+    const completed = n.getAttribute('data-nexus-completed') === '1';
+    let payload: any;
+    const raw = n.getAttribute('data-nexus-payload');
+    if (raw) { try { payload = JSON.parse(decodeURIComponent(raw)); } catch { /* 忽略损坏的 payload */ } }
+    let inner = n.innerHTML === '<br>' ? '' : n.innerHTML;
+    // 去掉为外部应用加的装饰符号，粘回本应用时不会变成正文
+    if (type === 'todo') inner = inner.replace(/^(☐|☑)\s?/, '');
+    if (type === 'callout') inner = inner.replace(/^💡\s?/, '');
+    return { html: inner, type, indent, completed, payload };
+  });
+};
+
+// 兜底：有些浏览器/环境粘贴时拿不到 text/html 元数据，只能从纯文本前缀恢复类型。
+// 我们复制时写出的正是这套前缀（也是 Notion/Markdown 通用写法）。
+const parsePlainLine = (line: string): { type: string | null; text: string; indent: number; completed: boolean } => {
+  const lead = line.match(/^([ \t]*)(.*)$/);
+  const indent = lead ? Math.min(4, Math.floor(lead[1].replace(/\t/g, '  ').length / 2)) : 0;
+  let s = lead ? lead[2] : line;
+  let type: string | null = null;
+  let completed = false;
+  if (/^- \[x\]\s+/i.test(s)) { type = 'todo'; completed = true; s = s.replace(/^- \[x\]\s+/i, ''); }
+  else if (/^- \[ \]\s+/.test(s)) { type = 'todo'; s = s.replace(/^- \[ \]\s+/, ''); }
+  else if (/^#{1,3}\s+/.test(s)) { type = `h${(s.match(/^(#{1,3})/) as RegExpMatchArray)[1].length}`; s = s.replace(/^#{1,3}\s+/, ''); }
+  else if (/^[-*]\s+/.test(s)) { type = 'bullet'; s = s.replace(/^[-*]\s+/, ''); }
+  else if (/^\d+\.\s+/.test(s)) { type = 'numbered'; s = s.replace(/^\d+\.\s+/, ''); }
+  else if (/^>\s+/.test(s)) { type = 'quote'; s = s.replace(/^>\s+/, ''); }
+  else if (/^▸\s+/.test(s)) { type = 'toggle'; s = s.replace(/^▸\s+/, ''); }
+  else if (/^💡\s+/.test(s)) { type = 'callout'; s = s.replace(/^💡\s+/, ''); }
+  else if (/^———$/.test(s.trim())) { type = 'divider'; s = ''; }
+  return { type, text: s, indent, completed };
+};
+
 // 键盘扩展选区：锚点沿用已有选区的起点，没有则以当前光标为锚点。
 // 注意：绝不能先 focus() 再读选区——focus 会清掉选区导致锚点丢失（原 extendSelectionTo 正是踩了这个坑）。
 const extendSelectionByKeyboard = (fromId: string, fromPos: number, targetId: string, targetOffset: number) => {
@@ -5678,7 +5874,8 @@ const softDeleteTasks = (ids: Set<string>): number => {
 // 删除逻辑选区覆盖的内容：中间块整块删除，首尾块保留未选中的部分并合并
 const deleteSelectionContents = (): boolean => {
   const logical = getLogicalSelection();
-  const a = logical?.a ?? selAnchor.value; const f = logical?.f ?? selFocus.value;
+  // 逻辑选区优先：原生 Selection 跨块时只剩首块，直接用它会砍掉后面选中的行
+  const a = selAnchor.value ?? logical?.a; const f = selFocus.value ?? logical?.f;
   if (!a || !f) return false;
   if (a.blockId === f.blockId && a.offset === f.offset) return false;
   const list = activePage.value?.tasks;
@@ -6085,36 +6282,100 @@ const handlePaste = (e: ClipboardEvent, task: Task, index: number) => {
 
   const raw = e.clipboardData?.getData('text/plain') ?? '';
   const normalized = raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-  if (normalized.indexOf('\n') === -1) return; // 单行交给浏览器默认行为，保留富文本
+  // 本应用复制出的多行内容带结构化元数据；外部富文本没有，走原有继承逻辑
+  const metaAll = parseClipboardHtml(e.clipboardData?.getData('text/html') ?? '');
+  const sel = resolveLogicalRange();
+  // 没有多行文本也没有逻辑选区：交给浏览器默认行为，保留块内富文本与原生选区
+  if (normalized.indexOf('\n') === -1 && !sel) return;
   e.preventDefault();
-
-  const target = e.currentTarget as HTMLElement;
-  const pos = getCaretPosition(target);
-  const currentText = target.textContent || '';
-  const before = currentText.slice(0, pos);
-  const after = currentText.slice(pos);
 
   let lines = normalized.split('\n');
   while (lines.length > 1 && lines[lines.length - 1] === '') lines.pop(); // 丢弃末尾空行
+  const meta = metaAll && metaAll.length === lines.length ? metaAll : null;
+  // 没有 HTML 元数据时，从纯文本前缀恢复类型（本应用复制会写这些前缀）；
+  // 完全没有类型前缀的外部纯文本仍返回 null，保持原有继承行为。
+  const plain = lines.map(parsePlainLine);
+  const srcs: ClipMeta[] | null = meta ?? (plain.some((p) => p.type)
+    ? plain.map((p) => ({
+        html: escapeHtml(p.text),
+        type: p.type ?? 'text',
+        indent: p.indent,
+        completed: p.completed,
+      }))
+    : null);
 
-  const inheritType = ['bullet', 'todo'].includes(task.type) ? task.type : 'text';
+  const target = e.currentTarget as HTMLElement;
+  const list = activePage.value.tasks;
+  let anchorTask = task;
+  let insertAt = list.findIndex((t) => t.id === task.id);
+  let before = '';
+  let after = '';
+
+  if (sel) {
+    // 粘贴覆盖跨块选区：首尾块各自保留选区外的行内格式（用 Range 切，不用 textContent）
+    anchorTask = list[sel.firstIdx];
+    insertAt = sel.firstIdx;
+    const firstEl = inputRefs.value[anchorTask.id];
+    const lastEl = inputRefs.value[list[sel.lastIdx].id];
+    before = firstEl ? splitBlockAtCaret(firstEl, sel.lo.offset).before : '';
+    after = lastEl ? splitBlockAtCaret(lastEl, sel.hi.offset).after : '';
+  } else {
+    // 普通光标：在当前块拆成前后两段，前段接第一行、后段接最后一行
+    const split = splitBlockAtCaret(target, getCaretPosition(target));
+    before = split.before;
+    after = split.after;
+  }
+
+  const inheritType = ['bullet', 'todo'].includes(anchorTask.type) ? anchorTask.type : 'text';
   const blocks = lines.map((line, i) => {
-    let content = escapeHtml(line);
+    // 有类型元数据（HTML 属性或纯文本前缀）就用对应内容，否则用转义后的纯文本行
+    let content = srcs ? srcs[i].html : escapeHtml(line);
     if (i === 0) content = before + content;
     if (i === lines.length - 1) content = content + after;
     return content;
   });
 
-  updateTask(task.id, { content: blocks[0] });
-  const rest = blocks.slice(1).map((content) => ({
-    id: newBlockId(),
-    type: inheritType,
-    content,
-    completed: false,
-    indentLevel: task.indentLevel || 0,
-  }));
-  activePage.value.tasks.splice(index + 1, 0, ...rest);
+  // 选区跨越的后续块（含终点块：其尾部已并入 after）打墓碑，避免粘贴后旧行残留
+  if (sel && sel.lastIdx > sel.firstIdx) {
+    softDeleteTasks(new Set(list.slice(sel.firstIdx + 1, sel.lastIdx + 1).map((t) => t.id)));
+  }
+
+  const firstSrc = srcs?.[0];
+  const anchorPatch: Partial<Task> = { content: blocks[0] };
+  if (firstSrc) {
+    // 首块也按粘贴内容的类型/层级转换，而不是沿用目标块原来的类型
+    anchorPatch.type = firstSrc.type;
+    anchorPatch.completed = firstSrc.completed;
+    anchorPatch.indentLevel = firstSrc.indent;
+    anchorPatch.payload = firstSrc.payload ?? makePayload(firstSrc.type);
+  }
+  updateTask(anchorTask.id, anchorPatch);
+  // 正在编辑的块会被 DOM 回写守卫跳过，这里主动同步，否则第一行只进模型不显形
+  const anchorEl = inputRefs.value[anchorTask.id];
+  if (anchorEl && anchorEl.innerHTML !== blocks[0]) anchorEl.innerHTML = blocks[0];
+
+  const rest = blocks.slice(1).map((content, k) => {
+    const i = k + 1;
+    const m = srcs?.[i];
+    const type = m?.type ?? inheritType;
+    const needPayload = m ? (m.payload ?? makePayload(type)) : (type === 'text' ? undefined : makePayload(type));
+    return {
+      id: newBlockId(),
+      type,
+      content,
+      completed: m?.completed ?? false,
+      indentLevel: m?.indent ?? anchorTask.indentLevel ?? 0,
+      payload: needPayload,
+    };
+  });
+  list.splice(insertAt + 1, 0, ...rest);
+  // 就地写回 prevId（整表替换会换掉块对象引用，干扰正在编辑的 DOM）
+  const rewritten = writePrevIds(list);
+  for (let i = 0; i < list.length; i++) list[i].prevId = rewritten[i].prevId;
+  markDirty(activePage.value.id);
+  selAnchor.value = null; selFocus.value = null;
   if (rest.length > 0) setFocusConfig(rest[rest.length - 1].id, 'end');
+  else setFocusConfig(anchorTask.id, 'end');
 };
 
 // 键盘高级拦截 (Tab 层级引擎 & 级联退格)
