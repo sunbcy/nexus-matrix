@@ -263,7 +263,7 @@
 
     <!-- 右侧主编辑区：页面切换微动画（与原生 Tab 节奏一致的淡入+轻微上移，150ms） -->
     <Transition name="page-fade" mode="out-in">
-    <main class="flex-1 relative custom-scrollbar flex flex-col" :class="overlayOpen ? 'overflow-hidden' : 'overflow-y-auto'" :key="activePage ? activePage.id : 'none'" v-if="activePage && (!isMobile || mobileView === 'content')" :ref="onMainRef" @scroll="onEditorScroll" @touchstart.passive="onEditorTouchStart" @touchmove.passive="onEditorTouchMove" @touchend.passive="onEditorTouchEnd" @touchcancel.passive="onEditorTouchEnd" @contextmenu="onEditorContextMenu">
+    <main class="flex-1 relative custom-scrollbar flex flex-col" :class="overlayOpen ? 'overflow-hidden' : 'overflow-y-auto'" :key="activePage ? activePage.id : 'none'" v-if="activePage && (!isMobile || mobileView === 'content')" :ref="onMainRef" @scroll="onEditorScroll" @dragover.prevent="onMainDragOver" @touchstart.passive="onEditorTouchStart" @touchmove.passive="onEditorTouchMove" @touchend.passive="onEditorTouchEnd" @touchcancel.passive="onEditorTouchEnd" @contextmenu="onEditorContextMenu">
       <div class="w-full h-1 bg-accent shadow-[0_0_10px_rgba(0,240,255,0.4)] shrink-0"></div>
 
       <!-- 页眉封面（Notion 的 Cover）：全出血，位于内容列之外、标题之上。
@@ -4197,12 +4197,22 @@ const stepDragAutoScroll = () => {
   if (delta !== 0) {
     const before = el.scrollTop;
     el.scrollTop = Math.max(0, Math.min(el.scrollHeight - el.clientHeight, before + delta));
-    if (el.scrollTop !== before) scheduleRecompute();   // 虚拟滚动窗口跟随
+    if (el.scrollTop !== before) {
+      scheduleRecompute();   // 虚拟滚动窗口跟随
+      // 滚动后按指针位置重算落点：否则蓝线停在滚动前的块上，松手 drop 落到错位目标。
+      updateDropTarget(dragPointerY, draggedTaskId.value);
+    }
   }
   dragAutoScrollRaf = requestAnimationFrame(stepDragAutoScroll);
 };
 const startDragAutoScroll = () => {
   if (dragAutoScrollRaf == null) dragAutoScrollRaf = requestAnimationFrame(stepDragAutoScroll);
+};
+/** <main> 上的 dragover：块外空白区（边缘热区多在这里）也要更新指针并驱动滚动 */
+const onMainDragOver = (e: DragEvent) => {
+  if (!draggedTaskId.value) return;
+  dragPointerY = e.clientY;
+  startDragAutoScroll();
 };
 
 // Slash 菜单选项 (新增多媒体)
@@ -4489,13 +4499,16 @@ const onHandleTouchStart = (task: Task, e: TouchEvent) => {
       if (Math.abs(ct.clientX - startX) > LONG_PRESS_MOVE_CANCEL_PX || Math.abs(ct.clientY - startY) > LONG_PRESS_MOVE_CANCEL_PX) cleanup();
       return;
     }
-    // 已进入拖拽：阻止页面滚动并实时更新落点
+    // 已进入拖拽：阻止页面滚动、实时更新落点，并驱动边缘自动滚动
     if (ev.cancelable) ev.preventDefault();
+    dragPointerY = ct.clientY;
+    startDragAutoScroll();
     updateDropTarget(ct.clientY, task.id);
   };
   const onEnd = (ev: TouchEvent) => {
     const wasFired = fired;
     cleanup();
+    stopDragAutoScroll();
     if (wasFired) {
       finishTouchDrag();
     } else {
