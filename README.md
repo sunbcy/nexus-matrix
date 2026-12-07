@@ -277,6 +277,17 @@ cd android
 | 墓碑页（已删除）恢复后 `deletedAt` 仍在 | `{**p, **incoming}` 合并无法清旧字段 | 恢复时显式传 `deletedAt: null` 覆盖 |
 | 存储写入失败用户无感知 | 失败只打 console，用户以为已保存 | `App.vue` 新增红色告警横幅（`storageError`），并提供「立即导出」兜底 |
 | 多标签页/多端同步互相覆盖 | 多实例后端各自内存不一致 | 同「切换页签消失」①，单实例后消除 |
+| 历史版本恢复后其它设备看不到（Android 只留本地历史） | `useSync.ts` 历史版本只写本机 IndexedDB `page_history`（旧注释明写「不同步」），从不进同步载荷；后端 `page_snapshots` 表与 `/snapshots` 接口前端从未调用 | 改为**服务端快照为准**：存档上推、打开面板拉取合并、恢复带 `snapshotId` 走服务端 barrier、删除/清空下发；后端新增 `DELETE /snapshots` 与 `DELETE /snapshots/{id}`（SQLite/Postgres 均实现，抽象基类有兼容默认）；本地遗留历史可一键迁移（见下方功能调整） |
+| Android 末尾行按 Enter 后行 block 错乱 | ① Enter 拆块用整表 `splice` 替换了所有块对象引用，WebView 的 DOM 回写守卫（`editingBlockId`/`isDomEditing`）跳过「数据→DOM」同步，旧块 DOM 留着拆分前全文；② 输入法确认候选时 `keydown` 仍带 `isComposing=true` 被守卫放行，浏览器原生插入空 `<div>/<br>` 被写进 content | Enter 拆块改为**就地写回 prevId**（与粘贴路径一致，不换对象引用）；`onCompositionEnd` 回写前清理原生空行残留 |
+| Web 拖拽排序生效但 Android 端不生效（刷新仍是旧顺序） | `markStructureDirty` 在 `remoteApplying` 竞态窗口只 `captureLocalChange` 暂存；随后 `applyRemotePages` 的 `resyncStampBaseline` 把新链写成「已提交」基线，300ms 后补提交因指纹相同被 `stampUpdated` 跳过 → web 拖拽从未上推到服务端 | 结构冻结登记**提前到竞态判断之前**；竞态中的结构变化记入 `pendingStructureDirty` 并在基线重写时 skip；广播窗口结束后清指纹缓存**强制提交**打本端 clock 上推；`handleDrop` 同样改就地写回 |
+| 折叠三角 / 圆点 / 序号 / 标注图标与复选框不在同一列（偏左、超出缩进） | 三角与圆点/序号/标注渲染在左侧手柄槽，而复选框在正文流，两者列不一致；早期把标记移入正文流又导致标记宽度叠加在缩进 margin 上，嵌套块看起来「多缩进一级」 | 所有块标记统一进左侧负边距槽位同一列、右对齐贴正文左缘 `-4px`；正文文字落在缩进层级左缘、不被标记推挤（Notion 风格）；移动端槽位按 `hasBlockMarker` 分档避免压字 |
+| 封面取景拖不到图片底部 | 拖动是「抓取图片」方向（向下拖露顶部）；且 `touchmove` 是 `passive` 不 `preventDefault`，触屏/触控板竖直拖动被页面滚动吞掉 | 改为「平移视野」方向（向下拖→底部）；`touchmove` 改非 passive 并 `preventDefault`；拖动中关闭过渡动画更跟手 |
+
+### 本轮功能调整（2026-12）
+- **页面标题与图标**：Web 标题 `frontend` → `Nexus Matrix`；favicon 换为 Nexus 图标（`public/favicon.ico`），补 `apple-touch-icon`（180px）。
+- **Android 启动图标**：用 `D:\Chrome_Downloads\nexus-matrix-icons\nexus-matrix-icon-master.png`（1254×1254）按密度重新生成 `ic_launcher` / `ic_launcher_round`（48/72/96/144/192px）与 `ic_launcher_foreground`（108/162/216/324/432px，图标缩至 92% 居中留安全区）；自适应图标背景保持白色 `#FFFFFF`，与图标白底融合。应用名本就是 `Nexus Matrix`（`strings.xml`）。
+- **封面署名移除**：删除封面右下角「Photo by … on …」块及 `coverCredit` computed（Unsplash License 署名非强制）；`coverMeta` 数据字段保留（随机封面去重仍依赖）。
+- **历史版本一键迁移**：历史面板对「无服务端 id」的本地遗留版本显示「⬆ 上传本机历史」按钮，`migrateLocalHistory` 逐条上推并保留原始时间戳、成功后回写 id（幂等）；其它设备打开历史面板即可看到。后端 `POST /snapshots` 支持客户端传入 `ts`（毫秒）以保留原始时间。
 
 ### 运行须知
 - **禁止同时启动多个 `py main.py`**：多实例共享同一 `nexus.db` 但内存 `pages_db` 不共享，REST 写入进程 A、WS 广播进程 B 的旧内存会覆盖前端正确数据，表现为内容偶尔消失。排查：`netstat -ano \| findstr :8010` 应只有一个 LISTEN。
