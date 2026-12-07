@@ -1133,7 +1133,15 @@ const stampWholeStructure = (pageId: string): void => {
   if (!pages) return;
   const p = pages.find((x) => x.id === pageId);
   if (!p) return;
-  const clk = bumpClock();
+  // 【关键修复】结构变更的戳必须严格大于本页所有现存块/页的 clock，否则服务端块级 LWW
+  // 会用「clock 更高的旧块」拒绝本次拖拽推来的新 prevId 链——这正是「Web 拖拽一直不生效」：
+  // 本地 lamport 可能落后于另一台设备推来的高 clock，bumpClock() 只保证本地单调，
+  // 不保证超过本页已知的最大 clock。这里取两者最大值，确保新链在裁决中必胜。
+  let maxClk = 0;
+  for (const t of p.tasks) maxClk = Math.max(maxClk, Number(t.clock) || 0);
+  maxClk = Math.max(maxClk, Number(p.clock) || 0);
+  const clk = Math.max(bumpClock(), maxClk + 1);
+  lamportClock = Math.max(lamportClock, clk);    // 同步本地 lamport，避免下次结构变更又落后
   const now = Date.now();
   p.clock = clk;
   p.deviceId = DEVICE_ID;
