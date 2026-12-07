@@ -1318,14 +1318,14 @@
         <div class="flex-1 overflow-y-auto custom-scrollbar px-4 py-3 text-sm">
           <div v-if="pageVersions.length === 0" class="py-10 text-center text-dim">暂无历史版本<br><span class="text-xs">编辑页面后会自动定时存档</span></div>
           <div v-else class="space-y-1">
-            <div v-for="(v, i) in [...pageVersions].reverse()" :key="v.ts" class="flex items-center justify-between gap-2 px-2 py-2 rounded-sm hover:bg-panel/40">
+            <div v-for="(v, i) in [...pageVersions].reverse()" :key="v.id || v.ts" class="flex items-center justify-between gap-2 px-2 py-2 rounded-sm hover:bg-panel/40">
               <div class="min-w-0">
                 <div class="text-sm text-display truncate">{{ v.title || '无标题' }}</div>
                 <div class="text-xs text-dim font-['JetBrains_Mono',monospace]">{{ formatVersionTime(v.ts) }} · {{ v.tasks?.length ?? 0 }} 块<template v-if="i === 0"> · 最新</template></div>
               </div>
               <div class="flex items-center gap-1 shrink-0">
                 <button @click="restoreVersion(v)" class="px-2 py-1 text-xs text-accent font-['JetBrains_Mono',monospace] hover:underline">恢复</button>
-                <button @click="deleteVersion(v.ts)" class="px-2 py-1 text-xs text-danger font-['JetBrains_Mono',monospace] hover:underline">删除</button>
+                <button @click="deleteVersion(v.ts, v.id)" class="px-2 py-1 text-xs text-danger font-['JetBrains_Mono',monospace] hover:underline">删除</button>
               </div>
             </div>
           </div>
@@ -3893,8 +3893,20 @@ const onCompositionEnd = (e: CompositionEvent, task: Task) => {
   const target = e.currentTarget as HTMLElement;
   const text = normalizeTriggerText(target.textContent || '');
   const type = SHORTCUT_TRIGGER[text];
-  if (type) runShortcut(type, task, target);
-  else updateTask(task.id, { content: target.innerHTML });
+  if (type) { runShortcut(type, task, target); return; }
+  // Android WebView：按 Enter 确认候选时 keydown 常仍带 isComposing=true 被守卫放行，
+  // 浏览器随即在 contenteditable 里原生插入空 <div>/<br>；若不清理就写进 content，
+  // 下次渲染会多出一个空行块（末尾行按 Enter 后「行 block 错乱」）。
+  let html = target.innerHTML;
+  if (/^<div><br><\/div>$/i.test(html) || /^<br>$/i.test(html)) {
+    html = '';
+    target.innerHTML = '';
+  } else {
+    // 去掉尾部因原生 Enter 追加的空行，但保留正文里的合法软换行
+    html = html.replace(/(?:<div><br><\/div>|<br>)+$/i, '');
+    if (html !== target.innerHTML) target.innerHTML = html;
+  }
+  updateTask(task.id, { content: html });
 };
 const actionMenuConfig = ref({ isOpen: false, x: 0, y: 0, taskId: '' });
 
@@ -4915,6 +4927,7 @@ const pageVersions = ref<PageVersion[]>([]);
 const openPageHistory = async () => {
   if (!activePage.value) return;
   historyPageId.value = activePage.value.id;
+  // getPageHistory 在线时以服务端快照为准（跨设备一致），离线时回退本地缓存
   pageVersions.value = await getPageHistory(activePage.value.id);
   historyOpen.value = true;
 };
@@ -4944,7 +4957,9 @@ const restoreVersion = async (v: PageVersion) => {
   if (!activePage.value) return;
   const pid = activePage.value.id;
   historyOpen.value = false;
-  const authoritative = await restorePageVersion(pid, { title: v.title, tasks: v.tasks });
+  // 带 snapshotId 走服务端权威恢复：后端会把「恢复前」状态也存成快照并广播 barrier，
+  // 所有设备内容收敛；历史列表本身由各端打开面板时从服务端快照表拉取。
+  const authoritative = await restorePageVersion(pid, { title: v.title, tasks: v.tasks }, v.id);
   if (authoritative) {
     applyAuthoritativeRestore(authoritative);
     flashDataMsg('已恢复该版本并同步到所有设备');
@@ -4955,9 +4970,9 @@ const restoreVersion = async (v: PageVersion) => {
   markDirty(pid);
   flashDataMsg('已本地恢复该版本（联网后将尝试同步）');
 };
-const deleteVersion = async (ts: number) => {
+const deleteVersion = async (ts: number, id?: string) => {
   if (!historyPageId.value) return;
-  pageVersions.value = await deletePageVersion(historyPageId.value, ts);
+  pageVersions.value = await deletePageVersion(historyPageId.value, ts, id);
 };
 const clearHistory = async () => {
   if (!historyPageId.value) return;
@@ -6567,8 +6582,13 @@ const handleKeyDown = (e: KeyboardEvent, task: Task, index: number) => {
     });
     const nextBlock = tasksList[rawIndex + 2];
     if (nextBlock) updateTask(nextBlock.id, { prevId: newId });
-    // 一次性重写整条链，兜底修复历史数据里缺失/错乱的 prevId
-    tasksList.splice(0, tasksList.length, ...writePrevIds(tasksList));
+    // 就地写回 prevId（不整表替换对象引用）：Android WebView 上正在编辑的块被
+    // DOM 回写守卫（editingBlockId / isDomEditing）跳过"数据→DOM"同步，若此处
+    // 换掉所有块的对象引用，旧块 DOM 保留拆分前全文、新块按 after 渲染，
+    // 表现为「末尾行按 Enter 后行 block 错乱」。与粘贴路径同样采用就地写回。
+    // 同时兜底修复历史数据里缺失/错乱的 prevId。
+    const rewritten = writePrevIds(tasksList);
+    for (let i = 0; i < tasksList.length; i++) tasksList[i].prevId = rewritten[i].prevId;
     // 结构是 LWW 最容易出错的窗口：立刻打本端 Lamport clock 并上推，
     // 不让远端广播在这几百毫秒里用旧 prevId 把行序排回去。
     markStructureDirty(activePage.value.id);

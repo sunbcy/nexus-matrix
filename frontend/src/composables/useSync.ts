@@ -588,13 +588,64 @@ const stampUpdated = (pages: Page[], onlyIds?: string[]): { changed: string[]; l
   return { changed, localOnly };
 };
 
-// === 页面历史版本（本地快照，不同步；独立 pageHistory store，按变化页节流保存） ===
-export interface PageVersion { ts: number; title: string; tasks: Task[]; }
+// === 页面历史版本（服务端快照为准 + 本地 IndexedDB 缓存，跨设备同步） ===
+// 早前版本只写本地 page_history，注释明确写「不同步」——结果某台设备恢复版本后，
+// 历史列表本身永远留在那台设备上（Android 端看到的仍是它自己的旧列表）。
+// 现在以服务端 page_snapshots 表为准：存档上推、开面板拉取、恢复带 snapshotId 走
+// 服务端原子 barrier、删除/清空同步下发；本地 IndexedDB 仅作离线缓存与秒开。
+export interface PageVersion {
+  id?: string;                 // 服务端快照 id（有 id 即已上推，删除/恢复走服务端）
+  ts: number;                  // 毫秒时间戳（服务端 ISO 字符串在拉取时转成本地 ms）
+  title: string;
+  tasks: Task[];
+}
 const HISTORY_MAX = 30;          // 每页最多保留的版本数
 const HISTORY_INTERVAL = 60_000; // 同页 60s 内只存一个版本，避免每次击键都存档
 const lastSnapAt = new Map<string, number>();
 
+/** 服务端快照 {id, ts(ISO), label, data:{title,tasks}} → 前端 PageVersion */
+const fromServerSnapshot = (s: any): PageVersion => ({
+  id: typeof s?.id === 'string' ? s.id : undefined,
+  ts: typeof s?.ts === 'string' ? (Date.parse(s.ts) || 0) : (Number(s?.ts) || 0),
+  title: typeof s?.data?.title === 'string' ? s.data.title : '',
+  tasks: Array.isArray(s?.data?.tasks) ? (s.data.tasks as Task[]) : [],
+});
+
+/** 拉取服务端快照，与本地合并去重（按 id，其次按 ts）。离线时返回 null 走本地缓存。 */
+export const fetchPageHistory = async (pageId: string): Promise<PageVersion[] | null> => {
+  if (!backendReachable) return null;
+  try {
+    const r = await apiRequest(`/pages/${encodeURIComponent(pageId)}/snapshots`);
+    if (!r?.success || !Array.isArray(r.data)) return null;
+    const remote = r.data.map(fromServerSnapshot).filter((v: PageVersion) => v.ts > 0);
+    const { pageHistoryGet, pageHistorySet } = await import('./idbStore');
+    let local: PageVersion[] = [];
+    try {
+      const v = await pageHistoryGet(pageId);
+      if (Array.isArray(v)) local = v as PageVersion[];
+    } catch { /* noop */ }
+    // 合并：服务端为准；本地未上推的版本（无 id 且 ts 不撞）也保留，避免离线存档丢失
+    const byKey = new Map<string, PageVersion>();
+    for (const v of remote) byKey.set(v.id ?? `local-${v.ts}`, v);
+    for (const v of local) {
+      const key = v.id ?? `local-${v.ts}`;
+      if (!byKey.has(key)) byKey.set(key, v);
+    }
+    const merged = [...byKey.values()]
+      .sort((a, b) => a.ts - b.ts)
+      .slice(-HISTORY_MAX);
+    try { await pageHistorySet(pageId, merged); } catch { /* noop */ }
+    return merged;
+  } catch (e) {
+    console.warn('[NEXUS SYNC] 拉取服务端历史版本失败，退回本地缓存', e);
+    return null;
+  }
+};
+
 export const getPageHistory = async (pageId: string): Promise<PageVersion[]> => {
+  // 在线优先服务端（跨设备一致），离线直接读本地缓存
+  const remote = await fetchPageHistory(pageId);
+  if (remote) return remote;
   try {
     const { pageHistoryGet } = await import('./idbStore');
     const v = await pageHistoryGet(pageId);
@@ -602,6 +653,18 @@ export const getPageHistory = async (pageId: string): Promise<PageVersion[]> => 
   } catch {
     return [];
   }
+};
+
+/** 上推单个快照到服务端（fire-and-forget，失败不阻塞本地存档） */
+const pushPageSnapshot = (pageId: string, version: PageVersion): void => {
+  if (!backendReachable) return;
+  void apiRequest(`/pages/${encodeURIComponent(pageId)}/snapshots`, {
+    method: 'POST',
+    body: JSON.stringify({
+      label: version.title || '自动存档',
+      data: { title: version.title, tasks: version.tasks },
+    }),
+  }).catch(() => { /* 远端失败：本地快照仍在，下次合并可补 */ });
 };
 
 const savePageVersion = async (pageId: string, version: PageVersion): Promise<void> => {
@@ -613,18 +676,25 @@ const savePageVersion = async (pageId: string, version: PageVersion): Promise<vo
     while (list.length > HISTORY_MAX) list.shift();
     await pageHistorySet(pageId, list);
   } catch { /* 历史存储失败不影响主流程 */ }
+  pushPageSnapshot(pageId, version);
 };
 
-export const deletePageVersion = async (pageId: string, ts: number): Promise<PageVersion[]> => {
+export const deletePageVersion = async (pageId: string, ts: number, id?: string): Promise<PageVersion[]> => {
+  let next: PageVersion[] = [];
   try {
     const { pageHistoryGet, pageHistorySet } = await import('./idbStore');
     const prev = await pageHistoryGet(pageId);
-    const next = (Array.isArray(prev) ? (prev as PageVersion[]) : []).filter((v) => v.ts !== ts);
+    next = (Array.isArray(prev) ? (prev as PageVersion[]) : []).filter((v) => v.ts !== ts && (!id || v.id !== id));
     await pageHistorySet(pageId, next);
-    return next;
   } catch {
     return [];
   }
+  // 服务端快照同步删除；老快照无 id 时按 ts 近似定位
+  if (backendReachable) {
+    if (id) void apiRequest(`/pages/${encodeURIComponent(pageId)}/snapshots/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => {});
+    else void apiRequest(`/pages/${encodeURIComponent(pageId)}/snapshots?ts=${ts}`, { method: 'DELETE' }).catch(() => {});
+  }
+  return next;
 };
 
 export const clearPageHistory = async (pageId: string): Promise<void> => {
@@ -632,6 +702,9 @@ export const clearPageHistory = async (pageId: string): Promise<void> => {
     const { pageHistoryRemove } = await import('./idbStore');
     await pageHistoryRemove(pageId);
   } catch { /* noop */ }
+  if (backendReachable) {
+    void apiRequest(`/pages/${encodeURIComponent(pageId)}/snapshots`, { method: 'DELETE' }).catch(() => {});
+  }
 };
 
 // 对刚发生变化的页存档一个版本（节流 + 跳过墓碑页）

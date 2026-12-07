@@ -1297,6 +1297,37 @@ async def list_page_snapshots(page_id: str, room: str = Depends(get_room)):
     return {"success": True, "data": await db.list_snapshots(page_id, room)}
 
 
+@app.delete("/api/pages/{page_id}/snapshots")
+async def clear_page_snapshots(page_id: str, request: Request, room: str = Depends(get_room)):
+    """清空该页所有服务端快照（跨设备生效）。可选 ?ts= 仅删该毫秒时间戳的一条。"""
+    ts_param = request.query_params.get("ts")
+    if ts_param:
+        # 老客户端没有快照 id，用本地毫秒 ts 反查服务端快照（存储是 ISO 字符串）
+        try:
+            target_ms = int(ts_param)
+        except ValueError:
+            target_ms = 0
+        for s in await db.list_snapshots(page_id, room):
+            s_ts = s.get("ts")
+            # ISO 字符串与毫秒本地时间比较：转 UTC 毫秒
+            try:
+                s_ms = int(datetime.fromisoformat(str(s_ts).replace("Z", "+00:00")).timestamp() * 1000)
+            except (ValueError, TypeError):
+                continue
+            if target_ms and abs(s_ms - target_ms) <= 1000:
+                await db.delete_snapshot(page_id, s["id"], room)
+        return {"success": True}
+    await db.clear_snapshots(page_id, room)
+    return {"success": True}
+
+
+@app.delete("/api/pages/{page_id}/snapshots/{snapshot_id}")
+async def delete_page_snapshot(page_id: str, snapshot_id: str, room: str = Depends(get_room)):
+    """删除单条服务端快照（跨设备生效）。"""
+    await db.delete_snapshot(page_id, snapshot_id, room)
+    return {"success": True}
+
+
 @app.post("/api/pages/{page_id}/restore")
 async def restore_page(page_id: str, payload: Dict, room: str = Depends(get_room)):
     """原子恢复：整页覆盖 + 墓碑 + revision + barrier 广播。"""

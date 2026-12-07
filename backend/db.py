@@ -92,6 +92,12 @@ class Database(ABC):
     async def get_snapshot(self, snapshot_id: str, room: str) -> Optional[Dict]:
         return None
 
+    async def delete_snapshot(self, page_id: str, snapshot_id: str, room: str) -> None:
+        raise NotImplementedError
+
+    async def clear_snapshots(self, page_id: str, room: str) -> None:
+        raise NotImplementedError
+
     @abstractmethod
     async def save_asset(self, asset_id: str, blob: bytes, room: str) -> None:
         """写入 / 覆盖二进制资产。"""
@@ -395,6 +401,20 @@ class SQLiteDatabase(Database):
             return None
         return {"id": row[0], "pageId": row[1], "ts": row[2], "label": row[3], "data": d}
 
+    def _sync_delete_snapshot(self, page_id: str, snapshot_id: str, room: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM page_snapshots WHERE id=? AND page_id=? AND room=?",
+                (snapshot_id, page_id, room),
+            )
+            self._conn.commit()
+
+    def _sync_clear_snapshots(self, page_id: str, room: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM page_snapshots WHERE page_id=? AND room=?", (page_id, room))
+            self._conn.commit()
+
     def _sync_save_asset(self, asset_id: str, blob: bytes, room: str) -> None:
         with self._lock:
             self._conn.execute(
@@ -599,6 +619,12 @@ class SQLiteDatabase(Database):
 
     async def get_snapshot(self, snapshot_id: str, room: str) -> Optional[Dict]:
         return await self._run(self._sync_get_snapshot, snapshot_id, room)
+
+    async def delete_snapshot(self, page_id: str, snapshot_id: str, room: str) -> None:
+        await self._run(self._sync_delete_snapshot, page_id, snapshot_id, room)
+
+    async def clear_snapshots(self, page_id: str, room: str) -> None:
+        await self._run(self._sync_clear_snapshots, page_id, room)
 
     async def save_asset(self, asset_id: str, blob: bytes, room: str) -> None:
         await self._run(self._sync_save_asset, asset_id, blob, room)
@@ -843,6 +869,17 @@ class PostgresDatabase(Database):
             return None
         return {"id": row["id"], "pageId": row["page_id"], "ts": row["ts"],
                 "label": row["label"], "data": _parse_data(row["data"]) or {}}
+
+    async def delete_snapshot(self, page_id: str, snapshot_id: str, room: str) -> None:
+        async with self._pool.acquire() as conn:
+            await conn.execute(
+                "DELETE FROM page_snapshots WHERE id=$1 AND page_id=$2 AND room=$3",
+                snapshot_id, page_id, room)
+
+    async def clear_snapshots(self, page_id: str, room: str) -> None:
+        async with self._pool.acquire() as conn:
+            await conn.execute(
+                "DELETE FROM page_snapshots WHERE page_id=$1 AND room=$2", page_id, room)
 
     async def save_page(self, page: Dict, room: str) -> None:
         ts = page.get("updatedAt") or _now_iso()
