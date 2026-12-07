@@ -343,6 +343,15 @@ def _page_fingerprint(page: Dict) -> str:
     return json.dumps(page, sort_keys=True, ensure_ascii=False, default=str)
 
 
+def _task_chain(page: Dict) -> List[tuple]:
+    """活块的 (id, prevId) 链指纹，用于识别「顺序变化」这类结构变更。
+
+    只比链、不比 clock/content：Enter / 拖拽 / 删除块都会改变链，
+    而普通打字只会改 content，不会被误判为结构变更。
+    """
+    return [(t.get("id"), t.get("prevId")) for t in (page.get("tasks") or []) if not t.get("deletedAt")]
+
+
 def _changed_pages(merged: List[Dict], existing: Dict[str, Dict]) -> List[Dict]:
     """从合并结果里挑出真正发生变化的页。
 
@@ -590,12 +599,46 @@ def _merge_pages(incoming: List[Dict], existing_pages: List[Dict]) -> List[Dict]
             merged[pid] = inc
             continue
 
+        # 结构变更兜底：拖拽 / Enter 会把整页重排并打新戳。若服务端残留着更高的
+        # 历史 clock（典型：历史版本恢复写入的 Date.now()），而客户端本地副本还没
+        # 吸收它，逐块 LWW 会用「高 clock 旧块」拒绝本次新链，表现为「Web 拖好了，
+        # 其它端刷新还是旧顺序」。这里以页级 updatedAt 判新旧、以链指纹确认确实是
+        # 结构变化；只让 incoming 的「顺序」生效，正文仍走块级 LWW，避免本地副本
+        # 陈旧的客户端把整页内容回退。普通打字不改链，因此不受影响。
+        structure_changed = (
+            _norm_ms(inc.get("updatedAt")) > _norm_ms(cur.get("updatedAt"))
+            and _task_chain(cur) != _task_chain(inc)
+        )
+        ceiling = 0
+        if structure_changed:
+            ceiling = max(
+                [int(cur.get("clock") or 0), int(inc.get("clock") or 0)] +
+                [int(t.get("clock") or 0) for t in (cur.get("tasks") or [])]
+            ) + 1
+
         # 两端都存在且未删：以 cur 为基，把 inc 合入（对齐前端"合入 local"）
         merged_page = {k: (list(v) if isinstance(v, list) else v) for k, v in cur.items()}
         _scalar_lww(merged_page, inc)
         merged_page["tasks"] = _tasks_lww(merged_page.get("tasks", []), inc.get("tasks", []))
+
+        if structure_changed:
+            # 顺序是整页语义：用 incoming 的 prevId 链覆盖合并结果。全体活块抬到
+            # 同一新 clock，保证广播到其它端后新链在 LWW 中胜出；正文保留上面的
+            # 合并结果，不被陈旧客户端的旧内容冲掉。
+            prev_by_id = {t.get("id"): t.get("prevId") for t in (inc.get("tasks") or [])}
+            inc_ts = _norm_ts(inc.get("updatedAt"))
+            for t in merged_page["tasks"]:
+                if t.get("deletedAt") or t.get("id") not in prev_by_id:
+                    continue
+                t["prevId"] = prev_by_id[t["id"]]
+                t["clock"] = ceiling
+                t["deviceId"] = inc.get("deviceId", t.get("deviceId"))
+                t["updatedAt"] = inc_ts
+            merged_page["clock"] = max(int(merged_page.get("clock") or 0), ceiling)
+
         # Lamport：合并后 clock 取双方最大值；winner 的 deviceId 随内容一起被采用。
-        merged_page["clock"] = max(int(cur.get("clock") or 0), int(inc.get("clock") or 0))
+        merged_page["clock"] = max(int(cur.get("clock") or 0), int(inc.get("clock") or 0),
+                                   int(merged_page.get("clock") or 0))
         merged[pid] = merged_page
 
     # 保留仅存在于服务端的页（其他设备创建、且 incoming 未提及的）

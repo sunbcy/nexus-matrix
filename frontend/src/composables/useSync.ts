@@ -1140,7 +1140,12 @@ const stampWholeStructure = (pageId: string): void => {
   let maxClk = 0;
   for (const t of p.tasks) maxClk = Math.max(maxClk, Number(t.clock) || 0);
   maxClk = Math.max(maxClk, Number(p.clock) || 0);
-  const clk = Math.max(bumpClock(), maxClk + 1);
+  // 服务端的历史版本恢复会把整页 clock 抬到服务端 Date.now()（1.7e12 量级）。
+  // 若本端还没收到那份广播，本地 max 仍停留在旧值，只用 max+1 打戳依然输给
+  // 服务端的高 clock 旧块，逐块 LWW 会拒绝本次拖拽的新链 —— 表现为「Web 拖好了，
+  // 刷新后其它端还是旧顺序」。以 Date.now() 为下限，与服务端恢复同一时钟语义，
+  // 保证结构变更必胜；服务端另有同样的兜底，防止设备间挂钟偏差。
+  const clk = Math.max(bumpClock(), maxClk + 1, Date.now());
   lamportClock = Math.max(lamportClock, clk);    // 同步本地 lamport，避免下次结构变更又落后
   const now = Date.now();
   p.clock = clk;
