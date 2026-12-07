@@ -4225,7 +4225,10 @@ const handleDrop = (e: DragEvent, task: Task) => {
     // 智能继承缩进等级
     draggedItem.indentLevel = task.indentLevel;
     tasksList.splice(dropPosition.value === 'top' ? newTargetIdx : newTargetIdx + 1, 0, draggedItem);
-    tasksList.splice(0, tasksList.length, ...writePrevIds(tasksList));
+    // 就地写回 prevId，不整表替换对象引用（与 Enter / 粘贴路径一致）：
+    // 避免 Android WebView 上正在编辑的块被 DOM 回写守卫跳过数据→DOM 同步而错乱。
+    const rewritten = writePrevIds(tasksList);
+    for (let i = 0; i < tasksList.length; i++) tasksList[i].prevId = rewritten[i].prevId;
     markStructureDirty(activePage.value.id);
   }
   resetDragState();

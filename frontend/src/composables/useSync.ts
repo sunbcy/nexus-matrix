@@ -881,6 +881,9 @@ let remoteApplying = false;   // 仅在 applyRemotePages 的应用窗口内为 t
 // 无 id 的结构回调主要来自远端整表赋值本身，不用暂存——真实的「本地新建页」
 // 由 applyRemotePages 比对应用前后的 id 集合单独识别并补推。
 let pendingLocalDirty = new Set<string>();
+// 结构变化撞上广播应用窗口时单独登记：这些页的基线不能被远端回声重写，
+// 且窗口结束后必须强制提交（即使指纹与基线相同），否则拖拽 / Enter 上推不出去。
+const pendingStructureDirty = new Set<string>();
 const captureLocalChange = (id?: string): void => {
   if (id) pendingLocalDirty.add(id);
 };
@@ -1120,14 +1123,24 @@ export const markDirty = (pageId: string) => {
  *  任何广播到达都能把旧链覆盖回来造成行序错乱。这里同步完成 stampUpdated + 上推，
  *  让新链第一时间带上本端 clock/deviceId，后续广播自然输给本地版本。 */
 export const markStructureDirty = (pageId: string) => {
-  if (remoteApplying) { captureLocalChange(pageId); return; }
+  // 结构冻结窗口：一旦本端做了结构变化（Enter / 拖拽 / 插入 / 删除），
+  // 立刻登记冻结，防止随后到达的服务端回声 / 其它设备广播用旧 prevId 把新链排回去。
+  // 关键：必须在 remoteApplying 判断**之前**登记——之前只在非竞态分支登记，
+  // 导致「拖拽恰好撞上广播应用窗口」时新链不被冻结、补提交又被基线吞掉，
+  // 表现为 web 拖拽生效但上推的服务端仍是旧链，其它设备刷新也是旧顺序。
+  structureFrozenPages.set(pageId, Date.now() + 2000);
+  if (remoteApplying) {
+    // 竞态窗口：结构变化必须保证上推。captureLocalChange 只暂存 id，
+    // 但 applyRemotePages 的 finally 会用 resyncStampBaseline 把新链写成基线，
+    // 随后 debouncedCommit 因指纹相同而跳过 → 新链永远推不出去。
+    // 这里额外把该页加进 dirtyPageIds，并让它逃过基线重写（见 applyRemotePages 的 skip）。
+    captureLocalChange(pageId);
+    pendingStructureDirty.add(pageId);
+    return;
+  }
   if (!currentPagesRef) return;
   const p = currentPagesRef.value.find((x) => x.id === pageId);
   if (!p) return;
-  // 结构冻结窗口：立即提交后 dirtyPageIds 会被清空，但服务端回声 / 其它设备广播
-  // 仍可能在几百毫秒内到达。这段窗口内继续冻结本端 prevId，避免 Enter 拆块后
-  // 新块被旧链排回末尾（安卓端「待办块中间 Enter → 新块跑到最后一行」）。
-  structureFrozenPages.set(pageId, Date.now() + 2000);
   debouncedCommit.cancel();            // 撤销挂起的普通提交，避免同一变化打两次 clock
   dataVersion.value++;
   dirtyPageIds.add(pageId);
@@ -1177,9 +1190,23 @@ const applyRemotePages = (incoming: Page[]): void => {
       remoteApplying = false;
       // 先把远端带来的页设成「已提交」，再补提交本端窗口内的编辑。
       // 顺序不能反：先 flush 会把本地编辑写进基线，导致它们永远不再被上推。
-      const skip = new Set<string>([...pendingLocalDirty, ...dirtyPageIds]);
+      const skip = new Set<string>([...pendingLocalDirty, ...pendingStructureDirty, ...dirtyPageIds]);
       resyncStampBaseline(currentPagesRef?.value ?? [], remoteIds, skip);
       flushPendingLocalDirty();
+      // 竞态中的结构变化（拖拽 / Enter）必须强制提交：它们的新 prevId 不能被
+      // 基线重写吞掉，且此时指纹可能与基线相同，普通 requestCommit 会被 stampUpdated
+      // 判定「没变」跳过。直接标脏 + 立即 commit，让新链第一时间打本端 clock 上推。
+      if (pendingStructureDirty.size) {
+        const ids = [...pendingStructureDirty];
+        pendingStructureDirty.clear();
+        for (const id of ids) {
+          dirtyPageIds.add(id);
+          // 清掉「已提交」指纹，确保 stampUpdated 一定给新链打戳上推
+          pageStampCache.delete(id);
+          syncStampCache.delete(id);
+        }
+        if (currentPagesRef) commitPages(currentPagesRef.value);
+      }
       if (hasLocalNewPage) requestCommit();   // 全量扫描把窗口内新建的页打戳上推
     }
   });
@@ -1760,6 +1787,8 @@ export const closeSync = () => {
   // 同步状态域整体复位：HMR / 重复挂载时不能把上一次会话的「待补提交」和
   // 应用链带进新会话，否则新连接会立刻提交一批已失效的页 id。
   pendingLocalDirty.clear();
+  pendingStructureDirty.clear();
+  structureFrozenPages.clear();
   remoteApplying = false;
   remoteApplyChain = Promise.resolve();
   dirtyPageIds.clear();
