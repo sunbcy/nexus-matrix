@@ -1356,7 +1356,7 @@
 <script setup lang="ts">
 import {computed, nextTick, onMounted, onUnmounted, reactive, ref, watch} from 'vue';
 import {
-  dataVersion, markDirty, onlineDevices, syncStatus, lastAuthError,
+  dataVersion, markDirty, markStructureDirty, onlineDevices, syncStatus, lastAuthError,
   retrySync, setStorageWarning, initSync, flushPendingSave, setReconcilePage,
   closeSync, writePrevIds, writePagePrevIds, previewNotionZip, commitImportPages,
   type PageVersion, getPageHistory, deletePageVersion, clearPageHistory,
@@ -2643,7 +2643,10 @@ const deleteSelectedBlocks = () => {
   if (target) { setFocusConfig(target.id, target.pos); return; }
 
   const newId = newBlockId();
-  list.push({ id: newId, type: 'text', content: '', completed: false, indentLevel: 0, prevId: null });
+  const last = [...list].reverse().find((t: Task) => !t.deletedAt);
+  list.push({ id: newId, type: 'text', content: '', completed: false, indentLevel: 0, prevId: last?.id ?? null });
+  list.splice(0, list.length, ...writePrevIds(list));
+  if (activePage.value) markStructureDirty(activePage.value.id);
   setFocusConfig(newId, 'start');
 };
 const duplicateSelectedBlocks = () => {
@@ -4205,6 +4208,8 @@ const handleDrop = (e: DragEvent, task: Task) => {
     // 智能继承缩进等级
     draggedItem.indentLevel = task.indentLevel;
     tasksList.splice(dropPosition.value === 'top' ? newTargetIdx : newTargetIdx + 1, 0, draggedItem);
+    tasksList.splice(0, tasksList.length, ...writePrevIds(tasksList));
+    markStructureDirty(activePage.value.id);
   }
   resetDragState();
 };
@@ -4382,6 +4387,7 @@ const finishTouchDrag = () => {
       item.indentLevel = target.indentLevel;
       list.splice(dropPosition.value === 'top' ? newTo : newTo + 1, 0, item);
       list.splice(0, list.length, ...writePrevIds(list));
+      markStructureDirty(activePage.value.id);
     }
   }
   resetDragState();
@@ -6082,14 +6088,25 @@ const deleteBlockAndFocus = (task: Task) => {
   if (after) { setFocusConfig(after.id, 'start'); mark(); return; }
 
   const newId = newBlockId();
-  list.push({ id: newId, type: 'text', content: '', completed: false, indentLevel: 0, prevId: null });
+  const last = [...list].reverse().find((t: Task) => !t.deletedAt);
+  list.push({ id: newId, type: 'text', content: '', completed: false, indentLevel: 0, prevId: last?.id ?? null });
+  list.splice(0, list.length, ...writePrevIds(list));
   setFocusConfig(newId, 'start');
-  mark();
+  if (activePage.value) markStructureDirty(activePage.value.id);
 };
 const duplicateTask = (id: string) => {
   if (!activePage.value) return;
   const idx = activePage.value.tasks.findIndex((t: Task) => t.id === id);
-  if (idx !== -1) { const newId = newBlockId(); activePage.value.tasks.splice(idx + 1, 0, { ...activePage.value.tasks[idx], id: newId }); }
+  if (idx !== -1) {
+    const newId = newBlockId();
+    const list = activePage.value.tasks;
+    const source = list[idx];
+    const next = list[idx + 1];
+    list.splice(idx + 1, 0, { ...source, id: newId, prevId: source.id });
+    if (next) next.prevId = newId;
+    list.splice(0, list.length, ...writePrevIds(list));
+    markStructureDirty(activePage.value.id);
+  }
   actionMenuConfig.value.isOpen = false;
 };
 // 上下移动块（Cmd/Ctrl + Shift + ↑/↓ / 移动端菜单上移下移）
@@ -6106,6 +6123,7 @@ const moveBlock = (taskId: string, dir: number) => {
   list.splice(target, 0, item);
   // 顺序已变：重写整条 prevId 链，保证三端合并时块顺序一致。
   list.splice(0, list.length, ...writePrevIds(list));
+  markStructureDirty(activePage.value.id);
 };
 
 // 调整块缩进层级（向右 +1 / 向左 -1）。移动端无 Tab 键盘，靠菜单按钮触发；
@@ -6551,6 +6569,9 @@ const handleKeyDown = (e: KeyboardEvent, task: Task, index: number) => {
     if (nextBlock) updateTask(nextBlock.id, { prevId: newId });
     // 一次性重写整条链，兜底修复历史数据里缺失/错乱的 prevId
     tasksList.splice(0, tasksList.length, ...writePrevIds(tasksList));
+    // 结构是 LWW 最容易出错的窗口：立刻打本端 Lamport clock 并上推，
+    // 不让远端广播在这几百毫秒里用旧 prevId 把行序排回去。
+    markStructureDirty(activePage.value.id);
 
     // 光标定位到新行开头
     setFocusConfig(newId, 'start');
@@ -6925,7 +6946,14 @@ const handleEmptyClick = (e: MouseEvent) => {
   const tasksList = activePage.value.tasks;
   const lastTask = [...tasksList].reverse().find((t: Task) => !t.deletedAt);
   if (lastTask && lastTask.content === '' && ['text', 'todo'].includes(lastTask.type)) setFocusConfig(lastTask.id, 'end');
-  else { const newId = newBlockId(); tasksList.push({ id: newId, type: 'text', content: '', completed: false, indentLevel: 0 }); setFocusConfig(newId, 'start'); }
+  else {
+    const newId = newBlockId();
+    const last = [...tasksList].reverse().find((t: Task) => !t.deletedAt);
+    tasksList.push({ id: newId, type: 'text', content: '', completed: false, indentLevel: 0, prevId: last?.id ?? null });
+    tasksList.splice(0, tasksList.length, ...writePrevIds(tasksList));
+    markStructureDirty(activePage.value.id);
+    setFocusConfig(newId, 'start');
+  }
 };
 // 点击+号按钮的处理函数（使用mousedown避免与拖拽冲突）
 let insertClickHandled = false;
@@ -6961,7 +6989,12 @@ const insertTask = (targetId: string, position: 'above' | 'below' = 'below'): st
     content: '',
     completed: false,
     indentLevel: targetTask.indentLevel || 0,
+    prevId: position === 'above' ? targetTask.prevId ?? null : targetId,
   });
+  // 整链重写：否则新块无 prevId 会被 orderTasks 判为 head，远端合并时行序错乱
+  const list = activePage.value.tasks;
+  list.splice(0, list.length, ...writePrevIds(list));
+  markStructureDirty(activePage.value.id);
   // 使用 focusConfig 让新行获得焦点
   focusConfig.value = { id: newId, pos: 'start' };
   return newId;

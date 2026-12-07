@@ -266,6 +266,15 @@ const versionCompare = (a: Versioned, b: Versioned): number => {
 const mergePages = (local: Page[], remote: Page[]): Page[] => {
   const out: Page[] = local.map((p) => ({ ...p, tasks: [...p.tasks] }));
   const byId = new Map(out.map((p) => [p.id, p]));
+  // 顺序链保护：本端刚做完插入 / Enter / 拖拽、还没等到提交打戳的页，
+  // prevId 仍是「新链 + 旧 clock」。若此时远端广播到达，整块 Object.assign
+  // 会用远端的旧 prevId 覆盖它，orderTasks 随即把行序排回旧状态 —— 安卓端
+  // 「按 Enter 后部分行错排」正是这个窗口。合并期间冻结这些页的 prevId。
+  const frozenPrev = new Map<string, Map<string, string | null | undefined>>();
+  for (const id of dirtyPageIds) {
+    const p = byId.get(id);
+    if (p) frozenPrev.set(id, new Map(p.tasks.map((t) => [t.id, t.prevId])));
+  }
 
   for (const rp of remote) {
     const lp = byId.get(rp.id);
@@ -354,11 +363,45 @@ const mergePages = (local: Page[], remote: Page[]): Page[] => {
       // 块没有 updatedAt（旧数据）时退化为「远端优先」，与历史行为一致，不至于丢块。
       if (versionCompare(rt as Versioned, lt as Versioned) >= 0) {
         Object.assign(lt, rt);
+        // 顺序是结构，不是普通块字段：本地正在编辑的页不允许远端把 prevId 换回旧链。
+        const frozen = frozenPrev.get(rp.id);
+        if (frozen?.has(rt.id)) (lt as Task).prevId = frozen.get(rt.id);
       }
     }
     lp.tasks = orderTasks(lp.tasks);
+    // 新块（远端有、本地没有）按本地链位置插入后，orderTasks 已按冻结链还原；
+    // 这里再核对一次，确保本端刚排好的相对顺序不会被远端数组顺序带偏。
+    const frozen = frozenPrev.get(rp.id);
+    if (frozen) {
+      rankByFrozenChain(lp.tasks, frozen);
+    }
   }
   return orderPages(out);
+};
+
+/** 按「冻结的 prevId 映射」把块数组还原成合并前的本地顺序。
+ *  只处理仍存活且仍在冻结表里的块；远端新增块按原数组顺序补到末尾，墓碑留末尾。 */
+const rankByFrozenChain = (tasks: Task[], frozen: Map<string, string | null | undefined>): void => {
+  const dead = tasks.filter((t) => t.deletedAt);
+  const live = tasks.filter((t) => !t.deletedAt);
+  const byId = new Map(live.map((t) => [t.id, t]));
+  const visited = new Set<string>();
+  const ordered: Task[] = [];
+  const heads = live.filter((t) => {
+    const pv = frozen.get(t.id);
+    return !pv || !byId.has(pv);
+  });
+  for (const head of heads) {
+    let cur: Task | undefined = head;
+    while (cur && !visited.has(cur.id)) {
+      visited.add(cur.id);
+      ordered.push(cur);
+      const nextId = live.find((t) => !visited.has(t.id) && frozen.get(t.id) === cur!.id)?.id;
+      cur = nextId ? byId.get(nextId) : undefined;
+    }
+  }
+  for (const t of live) if (!visited.has(t.id)) ordered.push(t);
+  tasks.splice(0, tasks.length, ...ordered, ...dead);
 };
 
 // 页面顺序链：按当前数组顺序，为每个父级分组重写 prevId（同块的 writePrevIds 思路）。
@@ -634,14 +677,8 @@ const normalizeFieldTs = (v: unknown): Record<string, number> | undefined => {
 };
 
 export const sanitizeLoadedPages = (pages: Page[]): Page[] =>
-  pages.map((p) => ({
-    ...p,
-    updatedAt: normalizeTs(p.updatedAt),
-    deletedAt: normalizeTs(p.deletedAt),
-    // 服务端不再下发本机视图态；给个默认展开初值，之后完全由本机维护。
-    isExpanded: p.isExpanded ?? true,
-    fieldTs: normalizeFieldTs(p.fieldTs),
-    tasks: (p.tasks ?? []).map((t) => {
+  pages.map((p) => {
+    const tasks = (p.tasks ?? []).map((t) => {
       let task: Task = { ...t, updatedAt: normalizeTs(t.updatedAt), deletedAt: normalizeTs(t.deletedAt) };
       if (task.content && task.content.indexOf('blob:') > -1) {
         // blob: URL 随文档卸载即失效，重启后必然变成破图。
@@ -655,8 +692,21 @@ export const sanitizeLoadedPages = (pages: Page[]): Page[] =>
         task = { ...task, content: '' };
       }
       return task;
-    }),
-  }));
+    });
+    // 存量坏链自愈：旧版插入路径漏写 prevId，导致 35+ 页出现多个 head，
+    // 远端合并时 orderTasks 会按 id 字典序重排 → 用户看到「Enter 后行错排」。
+    // 加载时按数组当前顺序重写成合法单链（数组顺序就是用户/服务端看到的行序）。
+    const healed = writePrevIds(tasks);
+    return {
+      ...p,
+      updatedAt: normalizeTs(p.updatedAt),
+      deletedAt: normalizeTs(p.deletedAt),
+      // 服务端不再下发本机视图态；给个默认展开初值，之后完全由本机维护。
+      isExpanded: p.isExpanded ?? true,
+      fieldTs: normalizeFieldTs(p.fieldTs),
+      tasks: healed,
+    };
+  });
 
 // === 配置 ===
 const LOCAL_STORAGE_KEY = 'nexus_matrix_pages_v3';
@@ -900,6 +950,11 @@ function debounce<T extends (...args: any[]) => void>(fn: T, wait: number) {
     }
     return false;
   };
+  debounced.cancel = (): void => {
+    if (timer) clearTimeout(timer);
+    timer = null;
+    pending = null;
+  };
 
   return debounced;
 }
@@ -941,6 +996,20 @@ const requestCommit = (id?: string) => {
 export const markDirty = (pageId: string) => {
   if (remoteApplying) { captureLocalChange(pageId); return; }
   requestCommit(pageId);
+};
+/** 结构变化（Enter 拆块 / 插入 / 拖拽）专用的立即提交：
+ *  普通 markDirty 只标脏 + 300ms 防抖，期间新块的 prevId 还没打 Lamport clock，
+ *  任何广播到达都能把旧链覆盖回来造成行序错乱。这里同步完成 stampUpdated + 上推，
+ *  让新链第一时间带上本端 clock/deviceId，后续广播自然输给本地版本。 */
+export const markStructureDirty = (pageId: string) => {
+  if (remoteApplying) { captureLocalChange(pageId); return; }
+  if (!currentPagesRef) return;
+  const p = currentPagesRef.value.find((x) => x.id === pageId);
+  if (!p) return;
+  debouncedCommit.cancel();            // 撤销挂起的普通提交，避免同一变化打两次 clock
+  dataVersion.value++;
+  dirtyPageIds.add(pageId);
+  commitPages(currentPagesRef.value);
 };
 const flushPendingLocalDirty = () => {
   const ids = [...pendingLocalDirty];

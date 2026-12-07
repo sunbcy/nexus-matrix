@@ -1231,9 +1231,15 @@ def _restore_page_from(base: Dict, snapshot_data: Dict, now_ms: int) -> Dict:
     snap_tasks = [t for t in (restored.get("tasks") or []) if not t.get("deletedAt")]
     snap_ids = {t.get("id") for t in snap_tasks}
     merged_tasks: List[Dict] = []
+    # 快照块必须和页面一起获得权威 clock/deviceId：只改 updatedAt 会让块级版本
+    # 落后于页级 clock，恢复后本地第一次 Enter 的新块还没打戳时，广播里的旧 prevId
+    # 在 LWW 平局下「远端优先」覆盖新链，安卓端表现为 Enter 后行序错乱。
+    restore_clock = max(int(base.get("clock") or 0), now_ms) + 1
     for t in snap_tasks:
         nt = dict(t)
         nt["updatedAt"] = now_ms
+        nt["clock"] = restore_clock
+        nt["deviceId"] = "server"
         nt.pop("deletedAt", None)
         merged_tasks.append(nt)
     # 快照之后新增、快照里没有的块：打墓碑而不是直接丢弃，保证其它端能消化删除
