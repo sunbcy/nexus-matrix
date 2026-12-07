@@ -4122,7 +4122,7 @@ const moveBlockTo = (target: 'start' | 'end' | string) => {
   }
   list.splice(at, 0, item);
   list.splice(0, list.length, ...writePrevIds(list));
-  markDirty(page.id);
+  markStructureDirty(page.id);
   closeMobileSheets();
 };
 
@@ -4168,6 +4168,43 @@ const draggedTaskId = ref<string | null>(null);
 const dragOverTaskId = ref<string | null>(null);
 const dropPosition = ref<'top' | 'bottom'>('bottom');
 
+// 块拖拽到视口边缘时自动滚动文档（对齐 Notion）：HTML5 DnD 的 dragover 会持续派发，
+// 但只有鼠标停在块上才触发，拖到空白处就不再滚动。这里用 rAF 循环按最后一次
+// dragover 的 clientY 判断边缘距离，持续滚动 scrollEl（<main>），直到拖拽结束。
+const DRAG_EDGE_PX = 96;        // 触发边缘滚动的热区高度
+const DRAG_EDGE_MAX_SPEED = 18; // 每帧最大滚动像素（贴边越近越快）
+let dragPointerY: number | null = null;
+let dragAutoScrollRaf: number | null = null;
+const stopDragAutoScroll = () => {
+  if (dragAutoScrollRaf != null) cancelAnimationFrame(dragAutoScrollRaf);
+  dragAutoScrollRaf = null;
+  dragPointerY = null;
+};
+const stepDragAutoScroll = () => {
+  dragAutoScrollRaf = null;
+  const el = scrollEl.value;
+  if (!draggedTaskId.value || !el || dragPointerY == null) return;
+  const rect = el.getBoundingClientRect();
+  const y = dragPointerY;
+  let delta = 0;
+  if (y < rect.top + DRAG_EDGE_PX) {
+    const t = Math.max(0, Math.min(1, (rect.top + DRAG_EDGE_PX - y) / DRAG_EDGE_PX));
+    delta = -Math.max(1, Math.round(t * DRAG_EDGE_MAX_SPEED));
+  } else if (y > rect.bottom - DRAG_EDGE_PX) {
+    const t = Math.max(0, Math.min(1, (y - (rect.bottom - DRAG_EDGE_PX)) / DRAG_EDGE_PX));
+    delta = Math.max(1, Math.round(t * DRAG_EDGE_MAX_SPEED));
+  }
+  if (delta !== 0) {
+    const before = el.scrollTop;
+    el.scrollTop = Math.max(0, Math.min(el.scrollHeight - el.clientHeight, before + delta));
+    if (el.scrollTop !== before) scheduleRecompute();   // 虚拟滚动窗口跟随
+  }
+  dragAutoScrollRaf = requestAnimationFrame(stepDragAutoScroll);
+};
+const startDragAutoScroll = () => {
+  if (dragAutoScrollRaf == null) dragAutoScrollRaf = requestAnimationFrame(stepDragAutoScroll);
+};
+
 // Slash 菜单选项 (新增多媒体)
 const activeSlashTaskId = ref<string | null>(null);
 const slashIndex = ref(0);
@@ -4205,9 +4242,12 @@ const handleDragStart = (e: DragEvent, task: Task) => {
   if (draggableTaskId.value !== task.id) { e.preventDefault(); return; }
   if (e.dataTransfer) { e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', task.id); }
   draggedTaskId.value = task.id; formatMenuConfig.value.isOpen = false;
+  startDragAutoScroll();
 };
 const handleDragOver = (e: DragEvent, task: Task) => {
   if (!draggedTaskId.value || draggedTaskId.value === task.id) return;
+  dragPointerY = e.clientY;                 // 更新指针位置，rAF 会在拖到空白处时继续滚动
+  startDragAutoScroll();
   dragOverTaskId.value = task.id;
   const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
   dropPosition.value = e.clientY < rect.top + rect.height / 2 ? 'top' : 'bottom';
@@ -4234,7 +4274,10 @@ const handleDrop = (e: DragEvent, task: Task) => {
   resetDragState();
 };
 const handleDragEnd = () => resetDragState();
-const resetDragState = () => { draggedTaskId.value = null; dragOverTaskId.value = null; draggableTaskId.value = null; };
+const resetDragState = () => {
+  stopDragAutoScroll();
+  draggedTaskId.value = null; dragOverTaskId.value = null; draggableTaskId.value = null;
+};
 
 // === 侧边栏页面拖拽（桌面 HTML5 DnD：重排 + 拖改层级，对齐 Notion） ===
 const draggedPageId = ref<string | null>(null);
@@ -5923,7 +5966,7 @@ const softDeleteTasks = (ids: Set<string>): number => {
     const tasks = activePage.value.tasks;
     const rewritten = writePrevIds(tasks);
     for (let i = 0; i < tasks.length; i++) tasks[i].prevId = rewritten[i].prevId;
-    markDirty(activePage.value.id);
+    markStructureDirty(activePage.value.id);
   }
   return n;
 };
@@ -6314,6 +6357,7 @@ const insertImageBlock = (file: File, afterIndex: number) => {
     );
     // 重写整条链，兜底修复历史数据里缺失/错乱的 prevId
     list.splice(0, list.length, ...writePrevIds(list));
+    if (activePage.value) markStructureDirty(activePage.value.id);
     setFocusConfig(textId, 'start');
     void resolveAsset(url).then((u) => { if (u) assetUrlCache[url] = u; });
   });
@@ -6441,7 +6485,7 @@ const handlePaste = (e: ClipboardEvent, task: Task, index: number) => {
   // 就地写回 prevId（整表替换会换掉块对象引用，干扰正在编辑的 DOM）
   const rewritten = writePrevIds(list);
   for (let i = 0; i < list.length; i++) list[i].prevId = rewritten[i].prevId;
-  markDirty(activePage.value.id);
+  markStructureDirty(activePage.value.id);
   selAnchor.value = null; selFocus.value = null;
   if (rest.length > 0) setFocusConfig(rest[rest.length - 1].id, 'end');
   else setFocusConfig(anchorTask.id, 'end');

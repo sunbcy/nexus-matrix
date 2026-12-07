@@ -1122,6 +1122,32 @@ export const markDirty = (pageId: string) => {
  *  普通 markDirty 只标脏 + 300ms 防抖，期间新块的 prevId 还没打 Lamport clock，
  *  任何广播到达都能把旧链覆盖回来造成行序错乱。这里同步完成 stampUpdated + 上推，
  *  让新链第一时间带上本端 clock/deviceId，后续广播自然输给本地版本。 */
+/** 结构变更后给整页所有块统一打上本端最新 clock。
+ *  LWW 是逐块裁决的：拖拽 / Enter 只改少量块的 prevId，其余块仍带旧 clock；
+ *  另一端带着「内容相同但顺序不同」的旧页上来时，那些旧块可能因 clock 不低
+ *  而被采纳，prevId 链被拼回旧顺序，表现为「Web 拖好后又被 Android 版本冲回去」。
+ *  结构操作是低频且语义上整页顺序是一个整体，所以这里给全块统一打戳，
+ *  让旧链在裁决中必胜不了。 */
+const stampWholeStructure = (pageId: string): void => {
+  const pages = currentPagesRef?.value;
+  if (!pages) return;
+  const p = pages.find((x) => x.id === pageId);
+  if (!p) return;
+  const clk = bumpClock();
+  const now = Date.now();
+  p.clock = clk;
+  p.deviceId = DEVICE_ID;
+  p.updatedAt = now;
+  for (const t of p.tasks) {
+    t.clock = clk;
+    t.deviceId = DEVICE_ID;
+    t.updatedAt = now;
+    blockStampCache.set(t.id, blockFingerprint(t));
+  }
+  pageStampCache.set(p.id, pageFingerprint(p));
+  syncStampCache.set(p.id, syncFingerprint(p));
+};
+
 export const markStructureDirty = (pageId: string) => {
   // 结构冻结窗口：一旦本端做了结构变化（Enter / 拖拽 / 插入 / 删除），
   // 立刻登记冻结，防止随后到达的服务端回声 / 其它设备广播用旧 prevId 把新链排回去。
@@ -1141,10 +1167,11 @@ export const markStructureDirty = (pageId: string) => {
   if (!currentPagesRef) return;
   const p = currentPagesRef.value.find((x) => x.id === pageId);
   if (!p) return;
+  stampWholeStructure(pageId);
   debouncedCommit.cancel();            // 撤销挂起的普通提交，避免同一变化打两次 clock
   dataVersion.value++;
   dirtyPageIds.add(pageId);
-  commitPages(currentPagesRef.value);
+  persistPages(currentPagesRef.value, [pageId]);  // 全块新戳必须随本次结构变化立即上推
 };
 const flushPendingLocalDirty = () => {
   const ids = [...pendingLocalDirty];
@@ -1201,11 +1228,12 @@ const applyRemotePages = (incoming: Page[]): void => {
         pendingStructureDirty.clear();
         for (const id of ids) {
           dirtyPageIds.add(id);
+          stampWholeStructure(id);   // 整页全块打戳：避免旧链块在 LWW 中翻盘
           // 清掉「已提交」指纹，确保 stampUpdated 一定给新链打戳上推
           pageStampCache.delete(id);
           syncStampCache.delete(id);
         }
-        if (currentPagesRef) commitPages(currentPagesRef.value);
+        if (currentPagesRef) persistPages(currentPagesRef.value, ids);
       }
       if (hasLocalNewPage) requestCommit();   // 全量扫描把窗口内新建的页打戳上推
     }
@@ -1220,6 +1248,9 @@ const reconcile = () => {
   const p = pages.find((x) => x.id === reconcilePageId);
   if (!p) return;
   // 激活页当前内容指纹 ≠ 上次提交时打的戳，且没被显式标脏 → 有漏网修改，补一次提交
+  // 结构冻结窗口内（拖拽 / Enter 刚改完顺序）绝不对账补提交：此刻若本端链
+  // 刚被旧广播改写，补提交会把旧链打上新 clock 上推，Web / Android 互相把对方顺序冲掉。
+  if (structureFrozenPages.has(p.id)) return;
   if (pageFingerprint(p) !== pageStampCache.get(p.id) && !dirtyPageIds.has(p.id)) {
     dataVersion.value++;
     dirtyPageIds.add(p.id);
