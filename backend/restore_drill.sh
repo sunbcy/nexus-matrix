@@ -197,7 +197,7 @@ echo " 验证内容 : sha256 / integrity_check / 统计 / 账号映射 / 临时�
 echo " 真实库   : 未被修改（全程只操作临时副本），当前仍为 $SCRIPT_DIR/nexus.db"
 echo ""
 echo " 【真实恢复 SOP】"
-echo "  1) 停后端：pkill -f 'main.py'"
+echo "  1) 停后端：kill \$(cat backend/nexus-backend.pid)（或 ./start_backend.sh 会精确停止旧实例）"
 echo "  2) 解压备份，按 manifest.restore_map 放回四件套"
 echo "  3) 删除残留 nexus.db-wal / nexus.db-shm（避免旧 WAL 覆盖恢复后的库）"
 echo "  4) 起后端：cd backend && ./start_backend.sh"

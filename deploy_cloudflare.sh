@@ -24,14 +24,65 @@ ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
 BACKEND_DIR="$ROOT_DIR/backend"
 ENV_FILE="$ROOT_DIR/.env"
 TUNNEL_LOG="$BACKEND_DIR/cloudflared.log"
+BACKEND_PID_FILE="$BACKEND_DIR/nexus-backend.pid"
+TUNNEL_PID_FILE="$BACKEND_DIR/cloudflared.pid"
 
 health() { curl -fsS http://127.0.0.1:8010/api/health >/dev/null 2>&1; }
 
+is_nexus_backend() {
+  local p="$1" cmd cwd
+  cmd="$(ps -p "$p" -o command= 2>/dev/null || true)"
+  [[ "$cmd" == *"main.py"* ]] || return 1
+  cwd="$(lsof -a -p "$p" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -1)"
+  [[ "$cwd" == "$BACKEND_DIR" || "$cmd" == *"$BACKEND_DIR"* ]]
+}
+
+stop_nexus_backend() {
+  local p
+  if [[ -f "$BACKEND_PID_FILE" ]]; then
+    p="$(cat "$BACKEND_PID_FILE" 2>/dev/null || true)"
+    if [[ "$p" =~ ^[0-9]+$ ]] && kill -0 "$p" 2>/dev/null && is_nexus_backend "$p"; then
+      kill "$p" 2>/dev/null || true
+    fi
+  fi
+  for p in $(lsof -nP -iTCP:8010 -sTCP:LISTEN -t 2>/dev/null || true); do
+    is_nexus_backend "$p" && kill "$p" 2>/dev/null || true
+  done
+  rm -f "$BACKEND_PID_FILE"
+}
+
+is_cloudflared_tunnel() {
+  local p="$1" cmd
+  cmd="$(ps -p "$p" -o command= 2>/dev/null || true)"
+  [[ "$cmd" == *"cloudflared tunnel"* ]]
+}
+
+is_nexus_tunnel() {
+  local p="$1" cmd
+  cmd="$(ps -p "$p" -o command= 2>/dev/null || true)"
+  [[ "$cmd" == *"cloudflared tunnel"* ]] || return 1
+  [[ "$cmd" == *"http://127.0.0.1:8010"* ]]
+}
+
+stop_nexus_tunnel() {
+  local p
+  if [[ -f "$TUNNEL_PID_FILE" ]]; then
+    p="$(cat "$TUNNEL_PID_FILE" 2>/dev/null || true)"
+    if [[ "$p" =~ ^[0-9]+$ ]] && kill -0 "$p" 2>/dev/null && is_cloudflared_tunnel "$p"; then
+      kill "$p" 2>/dev/null || true
+    fi
+  fi
+  for p in $(pgrep -f "cloudflared tunnel" 2>/dev/null || true); do
+    is_nexus_tunnel "$p" && kill "$p" 2>/dev/null || true
+  done
+  rm -f "$TUNNEL_PID_FILE"
+}
+
 # ---------- --stop ----------
-if [ "${1:-}" = "--stop" ]; then
-  echo "停止隧道与后端 ..."
-  pkill -f "cloudflared tunnel" 2>/dev/null || true
-  pkill -f "main.py" 2>/dev/null || true
+if [ "${1:-}" = "--stop" ] || [ "${1:-}" = "--stop-tunnel" ]; then
+  echo "停止本项目的隧道与后端 ..."
+  stop_nexus_tunnel
+  [ "${1:-}" = "--stop-tunnel" ] || stop_nexus_backend
   echo "已停止。"
   exit 0
 fi
@@ -60,13 +111,14 @@ fi
 echo "==> 后端健康 (http://127.0.0.1:8010)"
 
 # ---------- 3. 启动快速隧道 ----------
-pkill -f "cloudflared tunnel" 2>/dev/null || true
+stop_nexus_tunnel
 sleep 1
 # 用 127.0.0.1 而非 localhost：macOS 上 localhost 会优先解析成 IPv6 ::1，
 # 而 uvicorn 只监听 IPv4 0.0.0.0，日志里会出现 dial tcp [::1]:8010 refused。
 echo "==> 启动 Cloudflare 快速隧道 (127.0.0.1:8010) ..."
 nohup cloudflared tunnel --url http://127.0.0.1:8010 > "$TUNNEL_LOG" 2>&1 &
 CF_PID=$!
+echo "$CF_PID" > "$TUNNEL_PID_FILE"
 
 URL=""
 for _ in $(seq 1 40); do
@@ -101,7 +153,7 @@ echo "==> 已写入 $ENV_FILE : OAUTH_REDIRECT_BASE 与 CORS_ORIGINS"
 
 # ---------- 5. 重启后端使 .env 生效 ----------
 echo "==> 重启后端以加载新 .env ..."
-pkill -f "main.py" 2>/dev/null || true
+stop_nexus_backend
 sleep 2
 ( cd "$BACKEND_DIR" && ./start_backend.sh >/tmp/nexus_start.log 2>&1 & )
 for _ in $(seq 1 30); do health && break; sleep 1; done
@@ -130,7 +182,7 @@ echo "============================================================"
 echo ""
 echo "后端公网地址 : $URL"
 echo "隧道日志     : tail -F $TUNNEL_LOG"
-echo "仅停隧道     : pkill -f 'cloudflared tunnel'"
+echo "仅停隧道     : $0 --stop-tunnel"
 echo "停止全部     : $0 --stop"
 echo ""
 echo "===== 实时隧道日志（Ctrl+C 停止查看，隧道与后端继续运行）====="

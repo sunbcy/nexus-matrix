@@ -17,6 +17,35 @@ ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
 BACKEND_DIR="$ROOT_DIR/backend"
 FRONTEND_DIR="$ROOT_DIR/frontend"
 ENV_FILE="$ROOT_DIR/.env"
+BACKEND_PID_FILE="$BACKEND_DIR/nexus-backend.pid"
+FRONTEND_PID_FILE="$ROOT_DIR/.nexus-frontend.pid"
+
+is_nexus_backend() {
+  local p="$1" cmd cwd
+  cmd="$(ps -p "$p" -o command= 2>/dev/null || true)"
+  [[ "$cmd" == *"main.py"* ]] || return 1
+  cwd="$(lsof -a -p "$p" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -1)"
+  [[ "$cwd" == "$BACKEND_DIR" || "$cmd" == *"$BACKEND_DIR"* ]]
+}
+
+stop_nexus_backend() {
+  local p
+  if [[ -f "$BACKEND_PID_FILE" ]]; then
+    p="$(cat "$BACKEND_PID_FILE" 2>/dev/null || true)"
+    if [[ "$p" =~ ^[0-9]+$ ]] && kill -0 "$p" 2>/dev/null && is_nexus_backend "$p"; then
+      echo "  停止旧后端实例：$p"
+      kill "$p" 2>/dev/null || true
+      sleep 2
+    fi
+  fi
+  for p in $(lsof -nP -iTCP:"$BACKEND_PORT" -sTCP:LISTEN -t 2>/dev/null || true); do
+    if is_nexus_backend "$p"; then
+      echo "  停止旧后端实例：$p"
+      kill "$p" 2>/dev/null || true
+    fi
+  done
+  rm -f "$BACKEND_PID_FILE"
+}
 
 # ---- 默认端口 ----
 BACKEND_PORT="8010"
@@ -80,13 +109,8 @@ fi
 echo ""
 echo "[4/4] 启动服务..."
 
-# 停掉旧后端实例
-PIDS=$(pgrep -f "main.py" || true)
-if [ -n "$PIDS" ]; then
-  echo "  停止旧后端实例：$PIDS"
-  kill $PIDS 2>/dev/null || true
-  sleep 2
-fi
+# 停掉本项目旧后端实例
+stop_nexus_backend
 
 export NEXUS_API_KEY="${NEXUS_API_KEY:-Xz2lZyHjnAuYCzR_cPffdsaEdcIAYQcB7CHzfm428bw}"
 export STATIC_DIR="${STATIC_DIR:-$ROOT_DIR/frontend/dist}"
@@ -97,6 +121,7 @@ LOG_PATH="$BACKEND_DIR/backend.log"
 echo "  启动后端 (http://localhost:$BACKEND_PORT，日志 -> $LOG_PATH)..."
 nohup "$VENV_PY" "$BACKEND_DIR/main.py" > "$LOG_PATH" 2>&1 &
 BACKEND_PID=$!
+echo "$BACKEND_PID" > "$BACKEND_PID_FILE"
 echo "  后端 PID=$BACKEND_PID"
 
 sleep 6
@@ -107,22 +132,26 @@ else
   tail -n 15 "$LOG_PATH"
 fi
 
-# 退出时停止所有服务（后端 + 前端）
+# 退出时只停止本项目启动的后端与前端
 cleanup() {
   echo ""
-  echo "正在停止服务..."
-  # 停止后端
+  echo "正在停止本项目的后端与前端..."
   kill "$BACKEND_PID" 2>/dev/null || true
-  pkill -f "main.py" 2>/dev/null || true
-  # 停止前端 dev server（yarn dev / vite）
-  pkill -f "vite" 2>/dev/null || true
-  pkill -f "start_macos.sh" 2>/dev/null || true
-  echo "所有服务已停止"
+  if [[ -f "$FRONTEND_PID_FILE" ]]; then
+    kill "$(cat "$FRONTEND_PID_FILE" 2>/dev/null)" 2>/dev/null || true
+    rm -f "$FRONTEND_PID_FILE"
+  fi
+  rm -f "$BACKEND_PID_FILE"
+  echo "已停止"
 }
 trap cleanup EXIT INT TERM
 
 echo ""
 echo "  启动前端 dev server (http://localhost:$FRONTEND_PORT)..."
 echo "  按 Ctrl+C 退出（后端与前端会一并停止）"
-cd "$FRONTEND_DIR"
-yarn dev
+FRONTEND_LOG="$ROOT_DIR/.nexus-frontend.log"
+nohup "$FRONTEND_DIR/node_modules/.bin/vite" --port "$FRONTEND_PORT" --strictPort > "$FRONTEND_LOG" 2>&1 &
+FRONTEND_PID=$!
+echo "$FRONTEND_PID" > "$FRONTEND_PID_FILE"
+echo "  前端 PID=$FRONTEND_PID"
+wait "$FRONTEND_PID"

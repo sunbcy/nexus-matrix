@@ -34,26 +34,78 @@ BACKEND_DIR="$ROOT_DIR/backend"
 ENV_FILE="$ROOT_DIR/.env"
 TOKEN_FILE="$HOME/.cloudflared/tunnel_token.txt"
 TUNNEL_LOG="$BACKEND_DIR/cloudflared.log"
+BACKEND_PID_FILE="$BACKEND_DIR/nexus-backend.pid"
+TUNNEL_PID_FILE="$BACKEND_DIR/cloudflared.pid"
 
 TUNNEL_HOSTNAME="${TUNNEL_HOSTNAME:-nexus.sunbcy.homes}"
 PUBLIC_URL="https://${TUNNEL_HOSTNAME}"
 
 health() { curl -fsS http://127.0.0.1:8010/api/health >/dev/null 2>&1; }
 
-# ---------- --stop ----------
-if [ "${1:-}" = "--stop" ]; then
-  echo "停止隧道与后端 ..."
-  pkill -f "cloudflared tunnel" 2>/dev/null || true
-  pkill -f "main.py" 2>/dev/null || true
-  echo "已停止。"
-  exit 0
-fi
-
 # ---------- token ----------
 TOKEN="${CLOUDFLARE_TUNNEL_TOKEN:-}"
 if [ -z "$TOKEN" ] && [ -f "$TOKEN_FILE" ]; then
   TOKEN="$(cat "$TOKEN_FILE")"
 fi
+
+is_nexus_backend() {
+  local p="$1" cmd cwd
+  cmd="$(ps -p "$p" -o command= 2>/dev/null || true)"
+  [[ "$cmd" == *"main.py"* ]] || return 1
+  cwd="$(lsof -a -p "$p" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -1)"
+  [[ "$cwd" == "$BACKEND_DIR" || "$cmd" == *"$BACKEND_DIR"* ]]
+}
+
+stop_nexus_backend() {
+  local p
+  if [[ -f "$BACKEND_PID_FILE" ]]; then
+    p="$(cat "$BACKEND_PID_FILE" 2>/dev/null || true)"
+    if [[ "$p" =~ ^[0-9]+$ ]] && kill -0 "$p" 2>/dev/null && is_nexus_backend "$p"; then
+      kill "$p" 2>/dev/null || true
+    fi
+  fi
+  for p in $(lsof -nP -iTCP:8010 -sTCP:LISTEN -t 2>/dev/null || true); do
+    is_nexus_backend "$p" && kill "$p" 2>/dev/null || true
+  done
+  rm -f "$BACKEND_PID_FILE"
+}
+
+is_cloudflared_tunnel() {
+  local p="$1" cmd
+  cmd="$(ps -p "$p" -o command= 2>/dev/null || true)"
+  [[ "$cmd" == *"cloudflared tunnel"* ]]
+}
+
+is_nexus_tunnel() {
+  local p="$1" cmd
+  cmd="$(ps -p "$p" -o command= 2>/dev/null || true)"
+  [[ "$cmd" == *"cloudflared tunnel"* ]] || return 1
+  [[ -n "$TOKEN" && "$cmd" == *"--token $TOKEN"* ]]
+}
+
+stop_nexus_tunnel() {
+  local p
+  if [[ -f "$TUNNEL_PID_FILE" ]]; then
+    p="$(cat "$TUNNEL_PID_FILE" 2>/dev/null || true)"
+    if [[ "$p" =~ ^[0-9]+$ ]] && kill -0 "$p" 2>/dev/null && is_cloudflared_tunnel "$p"; then
+      kill "$p" 2>/dev/null || true
+    fi
+  fi
+  for p in $(pgrep -f "cloudflared tunnel" 2>/dev/null || true); do
+    is_nexus_tunnel "$p" && kill "$p" 2>/dev/null || true
+  done
+  rm -f "$TUNNEL_PID_FILE"
+}
+
+# ---------- --stop ----------
+if [ "${1:-}" = "--stop" ] || [ "${1:-}" = "--stop-tunnel" ]; then
+  echo "停止本项目的隧道与后端 ..."
+  stop_nexus_tunnel
+  [ "${1:-}" = "--stop-tunnel" ] || stop_nexus_backend
+  echo "已停止。"
+  exit 0
+fi
+
 if [ -z "$TOKEN" ]; then
   echo "错误: 未找到 Cloudflare Tunnel Token。" >&2
   echo "请执行以下之一:" >&2
@@ -104,7 +156,7 @@ upsert CORS_ORIGINS "$PUBLIC_URL"
 
 if [ "$needs_restart" = 1 ]; then
   echo "==> .env 已更新为 $PUBLIC_URL，重启后端以生效 ..."
-  pkill -f "main.py" 2>/dev/null || true
+  stop_nexus_backend
   sleep 2
   ( cd "$BACKEND_DIR" && ./start_backend.sh >/tmp/nexus_start.log 2>&1 & )
   for _ in $(seq 1 30); do health && break; sleep 1; done
@@ -122,11 +174,13 @@ else
 fi
 
 # ---------- 启动隧道 (token 模式, 无需 cert.pem) ----------
-pkill -f "cloudflared tunnel" 2>/dev/null || true
+stop_nexus_tunnel
 sleep 1
 echo "==> 启动 Cloudflare 隧道 (token 模式) -> $PUBLIC_URL ..."
 nohup cloudflared tunnel run --protocol http2 --token "$TOKEN" > "$TUNNEL_LOG" 2>&1 &
-echo "隧道 PID=$!"
+TUNNEL_PID=$!
+echo "$TUNNEL_PID" > "$TUNNEL_PID_FILE"
+echo "隧道 PID=$TUNNEL_PID"
 
 echo "==> 等待隧道连接 ..."
 for _ in $(seq 1 40); do
@@ -164,7 +218,7 @@ echo "============================================================"
 echo ""
 echo "公网地址     : $PUBLIC_URL"
 echo "隧道日志     : tail -F $TUNNEL_LOG"
-echo "仅停隧道     : pkill -f 'cloudflared tunnel'"
+echo "仅停隧道     : $0 --stop-tunnel"
 echo "停止全部     : $0 --stop"
 echo ""
 echo "===== 实时隧道日志（Ctrl+C 停止查看，隧道与后端继续运行）====="
