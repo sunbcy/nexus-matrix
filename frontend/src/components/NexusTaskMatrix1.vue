@@ -1309,6 +1309,11 @@
         <div class="flex items-center justify-between px-4 py-3 border-b border-line shrink-0">
           <span class="font-['JetBrains_Mono',monospace] text-sm text-display tracking-wider">历史版本</span>
           <div class="flex items-center gap-2">
+            <button v-if="hasLegacyVersions" @click="migrateHistory" :disabled="historyMigrating"
+                    class="text-xs text-accent font-['JetBrains_Mono',monospace] hover:underline disabled:opacity-50"
+                    title="老版本只存在本机的历史，一键上传到云端供其它设备查看">
+              {{ historyMigrating ? '上传中…' : '⬆ 上传本机历史' }}
+            </button>
             <button v-if="pageVersions.length" @click="clearHistory" class="text-xs text-danger font-['JetBrains_Mono',monospace] hover:underline">清空</button>
             <button class="w-11 h-11 md:w-8 md:h-8 flex items-center justify-center rounded-sm text-dim hover:text-display hover:bg-panel transition-colors" @click="closePageHistory" title="关闭">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
@@ -1359,7 +1364,7 @@ import {
   dataVersion, markDirty, markStructureDirty, onlineDevices, syncStatus, lastAuthError,
   retrySync, setStorageWarning, initSync, flushPendingSave, setReconcilePage,
   closeSync, writePrevIds, writePagePrevIds, previewNotionZip, commitImportPages,
-  type PageVersion, getPageHistory, deletePageVersion, clearPageHistory,
+  type PageVersion, getPageHistory, deletePageVersion, clearPageHistory, migrateLocalHistory,
   sessionState, reportSession, type SessionState,
   restorePageVersion, applyAuthoritativeRestore,
 } from '../composables/useSync';
@@ -4978,6 +4983,23 @@ const clearHistory = async () => {
   if (!historyPageId.value) return;
   await clearPageHistory(historyPageId.value);
   pageVersions.value = [];
+};
+// 老版本历史只存本机 IndexedDB；一键把无服务端 id 的遗留版本上推，让其它设备也能看到。
+const historyMigrating = ref(false);
+const hasLegacyVersions = computed(() => pageVersions.value.some((v) => !v.id));
+const migrateHistory = async () => {
+  if (!historyPageId.value || historyMigrating.value) return;
+  historyMigrating.value = true;
+  try {
+    const r = await migrateLocalHistory(historyPageId.value);
+    if (r.total === 0) flashDataMsg('没有需要上传的本地历史版本');
+    else if (r.failed === 0) flashDataMsg(`已上传 ${r.uploaded} 个历史版本到云端，其它设备打开即可看到`);
+    else flashDataMsg(`上传完成：成功 ${r.uploaded} 个，失败 ${r.failed} 个（可重试）`);
+    // 重新拉取：服务端为准 + 合并，刷新面板里的 id
+    pageVersions.value = await getPageHistory(historyPageId.value);
+  } finally {
+    historyMigrating.value = false;
+  }
 };
 const formatVersionTime = (ts: number): string => {
   const d = new Date(ts);

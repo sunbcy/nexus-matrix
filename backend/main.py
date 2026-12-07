@@ -362,23 +362,41 @@ def _changed_pages(merged: List[Dict], existing: Dict[str, Dict]) -> List[Dict]:
 
 
 def _heal_prev_id_chain(tasks: List[Dict]) -> List[Dict]:
-    """阶段三 F7：prevId 链自愈。
+    """阶段三 F7：prevId 链自愈 + 按链重排。
 
     三端并发编辑靠「prevId 链」确定性重建块顺序。但一个坏/旧客户端可能推送
     成环、断链、或 prevId 指向不存在块的链。若不处理，坏链会被原样入库并
     广播给所有端，导致各端 orderTasks 行为不一致。
 
-    策略：仅当链是「合法单链」（恰好一个头、无环、无悬空 prevId）时才原样保留；
-    否则按数组下标顺序重置为一条合法链（与前端 writePrevIds 等价），保证入库
-    数据对任意端都是确定性可还原的。墓碑块不参与链，统一挪到末尾。
+    关键修复：_tasks_lww 把新块 append 到数组末尾，旧逻辑只在链「非法」时
+    才按数组顺序重置；若链合法但数组顺序与链顺序不符（Enter 拆块插在中间、
+    新块 append 到末尾就是这种），旧逻辑原样返回，广播到端上按链重排后
+    新块就跑到末尾——安卓端「待办块中间 Enter 后新待办出现在最后一行」正是此因。
+    所以这里对合法链也要**按链真正重排数组**，让入库/广播顺序与链一致。
+
+    链非法时按数组下标顺序重置为一条合法链（与前端 writePrevIds 等价）。
+    墓碑块不参与链，统一挪到末尾。
     """
     if not tasks:
         return tasks
     dead = [t for t in tasks if t.get("deletedAt")]
     live = [t for t in tasks if not t.get("deletedAt")]
-    if not dead:
-        return _heal_chain(live)
-    return _heal_chain(live) + dead
+    healed = _heal_chain(live)
+    # 链可能刚被重写；按 healed 链重建实际数组顺序
+    by_id = {t.get("id"): t for t in healed}
+    ids = set(by_id)
+    ordered: List[Dict] = []
+    seen: set = set()
+    head = next((t for t in healed if not t.get("prevId") or t.get("prevId") not in ids), None)
+    cur = head
+    while cur is not None and cur.get("id") not in seen:
+        seen.add(cur.get("id"))
+        ordered.append(cur)
+        cur = next((t for t in healed if t.get("prevId") == cur.get("id") and t.get("id") not in seen), None)
+    for t in healed:  # 断链兜底：未串上的块按数组顺序补末尾
+        if t.get("id") not in seen:
+            ordered.append(t)
+    return ordered + dead
 
 
 def _heal_chain(live: List[Dict]) -> List[Dict]:
@@ -1281,10 +1299,19 @@ async def create_page_snapshot(page_id: str, payload: Dict, room: str = Depends(
     if cur is None:
         return {"success": False, "error": "Page not found"}
     now_ms = int(time.time() * 1000)
+    # 迁移场景：老客户端本地遗留版本要保留原始时间戳（毫秒），否则跨设备后历史全变成迁移当天。
+    # 服务端存储统一用 ISO 字符串，这里把客户端毫秒转回 ISO；非法值回退到当前时间。
+    snap_ts = _now_iso()
+    client_ts = payload.get("ts")
+    if isinstance(client_ts, (int, float)) and 0 < client_ts < 4102444800000:  # 上限 2100 年，挡脏值
+        try:
+            snap_ts = datetime.fromtimestamp(client_ts / 1000, timezone.utc).isoformat()
+        except (ValueError, OverflowError, OSError):
+            pass
     snap = {
         "id": f"snap-{page_id}-{uuid.uuid4().hex[:16]}",
         "pageId": page_id,
-        "ts": _now_iso(),
+        "ts": snap_ts,
         "label": payload.get("label"),
         "data": payload.get("data") or {k: v for k, v in cur.items() if k not in LOCAL_ONLY_FIELDS},
     }

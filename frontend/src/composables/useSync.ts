@@ -271,7 +271,10 @@ const mergePages = (local: Page[], remote: Page[]): Page[] => {
   // 会用远端的旧 prevId 覆盖它，orderTasks 随即把行序排回旧状态 —— 安卓端
   // 「按 Enter 后部分行错排」正是这个窗口。合并期间冻结这些页的 prevId。
   const frozenPrev = new Map<string, Map<string, string | null | undefined>>();
-  for (const id of dirtyPageIds) {
+  const nowMs = Date.now();
+  for (const [id, expires] of structureFrozenPages) if (expires <= nowMs) structureFrozenPages.delete(id);
+  const frozenIds = new Set<string>([...dirtyPageIds, ...structureFrozenPages.keys()]);
+  for (const id of frozenIds) {
     const p = byId.get(id);
     if (p) frozenPrev.set(id, new Map(p.tasks.map((t) => [t.id, t.prevId])));
   }
@@ -655,6 +658,45 @@ export const getPageHistory = async (pageId: string): Promise<PageVersion[]> => 
   }
 };
 
+/**
+ * 把本机「无服务端 id」的遗留历史版本一次性迁移上推（老版本只写本地 IndexedDB，
+ * 跨设备不可见）。逐条 POST，服务端保留原始 ts；成功后把 id 写回本地避免重复迁移。
+ * 返回 { total, uploaded, failed }。仅在线可用。
+ */
+export const migrateLocalHistory = async (pageId: string): Promise<{ total: number; uploaded: number; failed: number }> => {
+  const result = { total: 0, uploaded: 0, failed: 0 };
+  if (!backendReachable) return result;
+  const { pageHistoryGet, pageHistorySet } = await import('./idbStore');
+  let local: PageVersion[] = [];
+  try {
+    const v = await pageHistoryGet(pageId);
+    if (Array.isArray(v)) local = v as PageVersion[];
+  } catch { return result; }
+  const legacy = local.filter((v) => !v.id);   // 有 id 的已上推过，不重复
+  result.total = legacy.length;
+  if (!legacy.length) return result;
+  for (const v of legacy) {
+    try {
+      const r = await apiRequest(`/pages/${encodeURIComponent(pageId)}/snapshots`, {
+        method: 'POST',
+        body: JSON.stringify({
+          label: v.title || '自动存档',
+          ts: v.ts,
+          data: { title: v.title, tasks: v.tasks },
+        }),
+      });
+      if (!r?.success || !r.data?.id) { result.failed++; continue; }
+      // 写回服务端 id：后续删除/恢复走服务端，且不再被当作遗留重复迁移
+      v.id = r.data.id;
+      try { await pageHistorySet(pageId, local); } catch { /* noop */ }
+      result.uploaded++;
+    } catch {
+      result.failed++;
+    }
+  }
+  return result;
+};
+
 /** 上推单个快照到服务端（fire-and-forget，失败不阻塞本地存档） */
 const pushPageSnapshot = (pageId: string, version: PageVersion): void => {
   if (!backendReachable) return;
@@ -865,6 +907,9 @@ export const dataVersion = ref(0);
 const pageWatchStops = new Map<string, { obj: Page; stop: () => void }>();
 let dirtyPageIds = new Set<string>();   // 自上次提交以来动过的页
 let structureDirty = false;             // 发生了结构变化（增删页 / 整表替换），需按全量处理
+// 结构变更后的 prevId 冻结窗口（pageId → 过期时间戳）：Enter 拆块 / 插入 / 拖拽后，
+// 服务端回声或并发广播常用旧链把新块排到末尾。窗口内 mergePages 冻结本端 prevId。
+const structureFrozenPages = new Map<string, number>();
 
 const watchPages = (pagesRef: Ref<Page[]>): (() => void) => {
   const onChange = (id?: string) => {
@@ -1079,6 +1124,10 @@ export const markStructureDirty = (pageId: string) => {
   if (!currentPagesRef) return;
   const p = currentPagesRef.value.find((x) => x.id === pageId);
   if (!p) return;
+  // 结构冻结窗口：立即提交后 dirtyPageIds 会被清空，但服务端回声 / 其它设备广播
+  // 仍可能在几百毫秒内到达。这段窗口内继续冻结本端 prevId，避免 Enter 拆块后
+  // 新块被旧链排回末尾（安卓端「待办块中间 Enter → 新块跑到最后一行」）。
+  structureFrozenPages.set(pageId, Date.now() + 2000);
   debouncedCommit.cancel();            // 撤销挂起的普通提交，避免同一变化打两次 clock
   dataVersion.value++;
   dirtyPageIds.add(pageId);
